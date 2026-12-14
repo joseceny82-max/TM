@@ -2942,6 +2942,9 @@ def _save_used_proxy_ids(ids: set) -> None:
 
 
 SILENT_PROXY_HOST = os.environ.get('TM_SILENT_PROXY_HOST', 'lemonclub').strip().lower()
+# Países de salida del proxy aceptables para el registro (UE). El pool actual
+# es mixto EU; limitar a ES descartaba la práctica totalidad de los proxies.
+SILENT_OK_EXIT_COUNTRIES = {'ES', 'FR', 'PT', 'DE', 'IT', 'NL', 'BE', 'IE', 'AT', 'PL'}
 KETCH_DISMISS_JS = r"""() => {
   const root = document.querySelector('#lanyard_root, [id*=ketch i]');
   if (!root) return 'none';
@@ -3113,7 +3116,11 @@ def _create_silent_profile(country: str = 'ES', max_tries: int = 6) -> Optional[
         cc = (info or {}).get('country')
         org = (info or {}).get('org') or ''
         bad_asn = next((a for a in SILENT_BLOCKED_ASNS if org.upper().startswith(a)), None)
-        if (not env_id or cc != country.upper() or not ip or ip in used_ips
+        # Países de salida aceptables: cualquier UE (el pool quantum es mixto
+        # EU y la mayoría no sale por ES; TM no exige IP española — antes solo
+        # se aceptaba ES y se descartaba casi todo el pool).
+        if (not env_id or (cc or '').upper() not in SILENT_OK_EXIT_COUNTRIES
+                or not ip or ip in used_ips
                 or is_subnet24_burned(ip) or bad_asn):
             log(f'  · {name} descartado (ip={ip} pais={cc}' + (f' asn={bad_asn} vetado' if bad_asn else '') + ')')
             continue
