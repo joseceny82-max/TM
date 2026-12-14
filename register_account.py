@@ -1726,6 +1726,21 @@ def _phone_relentless_inner(page: Page, user: UserRow, phone_inp, run: RunState,
             sms_receiver.cancel_order(order); blocked.add(phone); save_blocked_phones(blocked); continue
         phone_inp = fresh_inp
 
+        # Pre-chequeo: si TM ya marcó el navegador (detección de automatización),
+        # el input está deshabilitado y el click quemaría 30s de timeout — abortar
+        # el intento entero y rotar IP/navegador.
+        try:
+            body_pre = (page.evaluate('()=>document.body.innerText.slice(0,1500)') or '').lower()
+            if any(p in body_pre for p in ('herramientas automatizadas', 'automated tools', 'automation tools')):
+                log('  🚫 TM detectó automatización pre-tipeo — cancel orden + rotación IP')
+                try: sms_receiver.cancel_order(order)
+                except Exception: pass
+                raise RuntimeError('bot_block_detected: "herramientas automatizadas" (pre-tipeo)')
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
+
         # FAST paste con fill() — dispara eventos React. Validación tolera auto-formato TM
         # (TM añade prefix "+34" y espacios entre grupos: "636443875" → "+34 636 44 38 75")
         try:
@@ -1868,8 +1883,16 @@ def _phone_relentless_inner(page: Page, user: UserRow, phone_inp, run: RunState,
                     body_now = (page.evaluate('()=>document.body.innerText.slice(0,1200)') or '').lower()
                     if any(p in body_now for p in PHONE_REJECT_PATTERNS):
                         hit_p = next(p for p in PHONE_REJECT_PATTERNS if p in body_now)
+                        # Detección de AUTOMATIZACIÓN (no problema del número):
+                        # TM deshabilita el input y todo reintento en ESTE
+                        # navegador/IP fallará — abortar el intento completo
+                        # (bot_block_detected → blacklist IP + navegador nuevo).
+                        if hit_p in ('herramientas automatizadas', 'automated tools', 'automation tools'):
+                            raise RuntimeError(f'bot_block_detected: "{hit_p}" (phone)')
                         log(f'  🚫 TM rechazó el número durante la espera del SMS ("{hit_p}")')
                         phone_rejected = True
+                except RuntimeError:
+                    raise
                 except Exception as e:
                     log(f'  ⚠ check rechazo err (no fatal): {str(e)[:80]}')
             if phone_rejected or order_dead_early: break
