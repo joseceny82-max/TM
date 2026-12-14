@@ -5,7 +5,8 @@ Drop-in replacement de la superficie de `bot_orchestrator` que usa
 
     _pick_lock, _active_profiles,
     _pick_fresh_profile(country_code=..., quemados=...) -> {profile, env_id, ip}
-    _start_profile(env_id) -> debugPort
+    _start_profile(env_id) -> debugPort (int) | wsEndpoint (str, motores Firefox/
+    Camoufox sin CDP — conectar con pw.firefox.connect(ws)) | None
     _release_profile(profile_label)
     _close_profile_clean(env_id, port, profile_label)
 
@@ -138,15 +139,23 @@ def _pick_fresh_profile(country_code: str = "ES", quemados: Optional[Set[str]] =
     return None
 
 
-def _start_profile(env_id: str) -> Optional[int]:
-    """Abre el perfil con enganche CDP y devuelve el puerto (mismo contrato
-    que bot_orchestrator._start_profile). None si no se concedió CDP o falló."""
+def _start_profile(env_id: str):
+    """Abre el perfil y devuelve un handle de conexión (mismo contrato que
+    bot_orchestrator._start_profile, que devuelve el puerto CDP):
+      - int  -> puerto CDP (motores Chromium/Brave): conectar vía
+                http://127.0.0.1:<port>/json/version + connect_over_cdp.
+      - str  -> wsEndpoint de Playwright (motores Firefox/Camoufox, que no
+                hablan CDP): conectar con pw.firefox.connect(ws).
+    None si no se concedió enganche o falló."""
     try:
         r = _post(f"/v1/profiles/{env_id}/open",
                   {"cdp": True, "headless": SILENT_HEADLESS}, timeout=60)
         cdp = r.get("cdp") or {}
         port = cdp.get("port")
-        return int(port) if port else None
+        if port:
+            return int(port)
+        ws = (r.get("playwright") or {}).get("wsEndpoint")
+        return ws or None
     except Exception:
         return None
 
@@ -155,31 +164,34 @@ def _release_profile(profile_label: str) -> None:
     _active_profiles.discard(profile_label)
 
 
-def _close_profile_clean(env_id: str, port: int, profile_label: str = "") -> Dict[str, Any]:
+def _close_profile_clean(env_id: str, port, profile_label: str = "") -> Dict[str, Any]:
     """Cierra el navegador vía API. Limpieza CDP de cookies/historial best-effort
-    (misma política que MoreLogin: reutiliza cookie_filter y browser_cleanup)."""
+    (misma política que MoreLogin: reutiliza cookie_filter y browser_cleanup).
+    La limpieza CDP solo aplica a handles de puerto (Chromium); los handles
+    ws (Camoufox/Firefox) no hablan CDP — ahí solo se cierra vía API."""
     out: Dict[str, Any] = {"closed": False}
     try:
-        from playwright.sync_api import sync_playwright
-        v = requests.get(f"http://127.0.0.1:{port}/json/version", timeout=5).json()
-        with sync_playwright() as pw:
-            b = pw.chromium.connect_over_cdp(v["webSocketDebuggerUrl"])
-            ctx = b.contexts[0] if b.contexts else None
-            if ctx:
-                try:
-                    import cookie_filter
-                    cookies = ctx.cookies()
-                    keep, drop, unknown = cookie_filter.partition_cookies(cookies)
-                    out.update(keep=len(keep), drop=len(drop), unknown=len(unknown))
-                    ctx.clear_cookies()
-                except Exception:
-                    pass
-                try:
-                    import browser_cleanup as _bc
-                    out["history"] = _bc.clear_history_via_cdp(ctx)
-                except Exception as _e:
-                    out["history_err"] = str(_e)[:120]
-            b.close()
+        if isinstance(port, int):
+            from playwright.sync_api import sync_playwright
+            v = requests.get(f"http://127.0.0.1:{port}/json/version", timeout=5).json()
+            with sync_playwright() as pw:
+                b = pw.chromium.connect_over_cdp(v["webSocketDebuggerUrl"])
+                ctx = b.contexts[0] if b.contexts else None
+                if ctx:
+                    try:
+                        import cookie_filter
+                        cookies = ctx.cookies()
+                        keep, drop, unknown = cookie_filter.partition_cookies(cookies)
+                        out.update(keep=len(keep), drop=len(drop), unknown=len(unknown))
+                        ctx.clear_cookies()
+                    except Exception:
+                        pass
+                    try:
+                        import browser_cleanup as _bc
+                        out["history"] = _bc.clear_history_via_cdp(ctx)
+                    except Exception as _e:
+                        out["history_err"] = str(_e)[:120]
+                b.close()
     except Exception:
         pass
     finally:
