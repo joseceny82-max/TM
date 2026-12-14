@@ -341,7 +341,11 @@ def _buy_smspool_es_clean(product: str) -> Dict[str, Any]:
                 _log.info("  ⚠ cancel de prefijo bloqueado err (no fatal): %s", e)
             continue
         return r
-    return last or {"ok": False, "error": "prefijo_bloqueado_reintentos"}
+    # Los 4 intentos dieron prefijos bloqueados: NO devolver el último (es un
+    # número que falla siempre) — fallar para que el caller reintente y, con
+    # el fallback, caiga en FR/PT.
+    return {"ok": False, "error": "prefijo_bloqueado_reintentos",
+            "raw": str(last.get('phone') if isinstance(last, dict) else last)}
 
 
 def _buy_smspool(country: str, product: str) -> Dict[str, Any]:
@@ -353,7 +357,7 @@ def _buy_smspool(country: str, product: str) -> Dict[str, Any]:
     # países con stock antes de rendirse — TM acepta SMS a números extranjeros.
     blob = str(r.get("error") or '') + ' ' + str(r.get("raw") or '')
     if (country or "").lower() == "es" and re.search(
-            r"couldn.?t find an available phone|no numbers? available|out of stock", blob, re.I):
+            r"couldn.?t find an available phone|no numbers? available|out of stock|prefijo_bloqueado", blob, re.I):
         for fb in SMSPOOL_COUNTRY_FALLBACK:
             r2 = _buy_smspool_once(fb, product)
             if r2.get("ok"):

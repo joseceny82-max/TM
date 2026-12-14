@@ -600,7 +600,8 @@ def open_profile(country: str, burned: set, run: RunState) -> tuple[BrowserConte
             blockers = ('su sesión se ha suspendido', 'su sesion se ha suspendido',
                         'algo en su forma de navegar', 'session has been suspended',
                         'pardon our interruption', 'access denied',
-                        'reference id:', 'unusual activity')
+                        'reference id:', 'unusual activity',
+                        'herramientas automatizadas', 'automated tools')
             if any(b in body_low for b in blockers):
                 log(f'  ⚠ HTTP pre-check detectó bot_block — blacklist IP {prof.get("ip")} y abortar', level='WARN')
                 try: save_used_ip(prof['ip'], f'bot_block_pre_check_{run.run_id}')
@@ -680,6 +681,7 @@ def detect_bot_block(page: Page) -> Optional[str]:
         'access denied', 'acceso denegado',
         'forma de navegar o en su red',
         'pardon our interruption', 'unusual activity',
+        'herramientas automatizadas', 'automated tools',
         'su sesion se ha suspendido',
         'sospechosa', 'reference id:',
         'your session has been suspended',
@@ -1788,6 +1790,7 @@ def _phone_relentless_inner(page: Page, user: UserRow, phone_inp, run: RunState,
             'reached the limit', 'reached the verification attempt limit',
             'contacte', 'no podemos verificar', 'cannot verify this phone',
             'número no es válido', 'numero no es valido', 'invalid phone number',
+            'herramientas automatizadas', 'automated tools', 'automation tools',
         )
         phone_rejected = False
         order_dead_early = False  # smspool marcó la orden CANCELED/EXPIRED antes del timeout
