@@ -1752,32 +1752,46 @@ def _phone_relentless_inner(page: Page, user: UserRow, phone_inp, run: RunState,
         except Exception:
             pass
 
-        # FAST paste con fill() — dispara eventos React. Validación tolera auto-formato TM
-        # (TM añade prefix "+34" y espacios entre grupos: "636443875" → "+34 636 44 38 75")
+        # TIPEO HUMANO por defecto (Datadome/TM marca el fill() JS ultrarrápido como
+        # automatización en sendSmsOtp — desde 14-dic el fast-fill fue detectado al
+        # 100%). Carácter a carácter con delay aleatorio, como una persona.
         try:
             phone_inp.click()
             phone_inp.fill('')
-            phone_inp.fill(digits)
-            page.wait_for_timeout(200)
+            for ch in digits:
+                phone_inp.type(ch, delay=random.randint(70, 160))
+                if random.random() < 0.12:
+                    page.wait_for_timeout(random.randint(120, 350))  # pausa humana ocasional
+            page.wait_for_timeout(random.randint(250, 600))
             actual_value = ''
             try: actual_value = phone_inp.input_value()
             except Exception: pass
             # Comparación tolerante: ambos solo dígitos, ignorando prefix +34
             actual_digits = ''.join(c for c in actual_value if c.isdigit())
             if actual_digits.endswith(digits) or actual_digits == digits:
-                log(f'  ✓ digits {digits} ingresados (value="{actual_value}") — fast fill OK')
+                log(f'  ✓ digits {digits} ingresados (value="{actual_value}") — tipeo humano OK')
             else:
-                log(f'  ⚠ value mismatched: "{actual_value}" no contiene {digits} — fallback char-by-char')
+                log(f'  ⚠ value mismatched: "{actual_value}" — reintento char-by-char rápido')
                 phone_inp.fill('')
-                for ch in digits: phone_inp.type(ch, delay=random.randint(15,30))
+                for ch in digits: phone_inp.type(ch, delay=random.randint(30, 60))
                 page.wait_for_timeout(200)
                 actual_value = phone_inp.input_value() if phone_inp else ''
-                log(f'  ✓ fallback OK (value="{actual_value}")')
+                log(f'  ✓ retry OK (value="{actual_value}")')
         except Exception as e:
             log(f'  ❌ tipeo phone falló: {e}')
             sms_receiver.cancel_order(order); blocked.add(phone); save_blocked_phones(blocked); continue
 
-        clicked = js_click(page, r'a[ñn]ade n[uú]mero|a[ñn]ade tu n[uú]mero', blue_only=False, exact=False)
+        # Click REAL con el ratón (no JS) — otro tell de automatización que Datadome puntúa.
+        clicked = None
+        try:
+            btn = page.locator('button:visible, a:visible, [role="button"]:visible').filter(
+                has_text=re.compile(r'a[ñn]ade (tu )?n[uú]mero', re.I)).first
+            btn.scroll_into_view_if_needed(timeout=3000)
+            page.wait_for_timeout(random.randint(200, 500))
+            btn.click(timeout=5000)
+            clicked = 'Añade número (click real)'
+        except Exception:
+            clicked = js_click(page, r'a[ñn]ade n[uú]mero|a[ñn]ade tu n[uú]mero', blue_only=False, exact=False)
         sent_at = datetime.now(timezone.utc)
         log(f'  click "{clicked}" @ {sent_at.astimezone().strftime("%H:%M:%S")}')
         if not clicked:
@@ -2093,8 +2107,32 @@ def _phone_relentless_inner(page: Page, user: UserRow, phone_inp, run: RunState,
             # Estrategia 0: JS UNIFICADO — set value + dispatch events + click confirm
             # en una sola llamada page.evaluate (1 round-trip a CDP).
             # React/Vue lee el value del fiber tras el input event, así que basta con
-            # nativeInputValueSetter para forzar synthetic events React.
-            r = code_inp.evaluate("""(inp, code) => {
+            # TIPEO HUMANO del código SMS (Datadome puntúa el paste JS como bot;
+            # mismo motivo que el tipeo del teléfono).
+            pasted = False
+            try:
+                code_inp.click()
+                code_inp.fill('')
+                for ch in str(sms_code):
+                    code_inp.type(ch, delay=random.randint(60, 140))
+                page.wait_for_timeout(random.randint(200, 500))
+                val = (code_inp.input_value() or '').strip()
+                if val == str(sms_code):
+                    pasted = True
+                    log(f'  ✓ SMS tipeado (humano) — value="{val}"')
+                    try:
+                        btn = page.get_by_role('button', name=re.compile(r'confirmar c[oó]digo|confirmar|verify', re.I)).first
+                        if btn and not btn.is_disabled():
+                            btn.click(timeout=4000)
+                            confirm_clicked = 'Confirmar código (click real)'
+                    except Exception:
+                        pass
+            except Exception as e:
+                log(f'  ⚠ tipeo humano SMS err: {e} — fallback JS')
+
+            # Fallback: paste JS nativo (si el tipeo humano no funcionó)
+            if not pasted:
+                r = code_inp.evaluate("""(inp, code) => {
                 if (!inp) return {ok:false, reason:'no_input'};
                 inp.focus();
                 // React strict mode: usar el setter nativo para que React detecte el cambio
@@ -2120,7 +2158,7 @@ def _phone_relentless_inner(page: Page, user: UserRow, phone_inp, run: RunState,
 
             if r and r.get('ok') and (r.get('value') or '').strip() == sms_code:
                 pasted = True
-                log(f'  ⚡ SMS pegado vía JS @ {(time.time()-paste_t0)*1000:.0f}ms — value="{r["value"]}" confirm_inline={r.get("confirmed")}')
+                log(f'  ⚡ SMS pegado vía JS (fallback) @ {(time.time()-paste_t0)*1000:.0f}ms — value="{r["value"]}" confirm_inline={r.get("confirmed")}')
                 if r.get('confirmed'):
                     # Skip el click confirmar separado más abajo
                     confirm_clicked = "Confirmar código (inline)"
