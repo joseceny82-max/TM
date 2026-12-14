@@ -3014,7 +3014,13 @@ def _version_key(v):
 
 
 def _silent_engine_id(se):
-    """Resuelve SILENT_ENGINE a un engineId de Silent (None = el de por defecto)."""
+    """Resuelve SILENT_ENGINE a un engineId de Silent (None = el de por defecto).
+
+    Chromium 'managed': se prefije la versión 157.0.8103.38 — la que dio 100%
+    de éxito en producción (11-12 nov). La 160 (que elige max()) la detecta
+    TM como automatización ("herramientas automatizadas") y bloquea el envío
+    del SMS. Override: TM_SILENT_ENGINE=eng_... o =max para volver al último.
+    """
     if SILENT_ENGINE.startswith('eng_'):
         return SILENT_ENGINE
     engines = se._get('/v1/engines') or []
@@ -3025,6 +3031,12 @@ def _silent_engine_id(se):
     if not cands:
         log(f'  ⚠ motor Silent "{SILENT_ENGINE}" no disponible; uso el de por defecto')
         return None
+    if SILENT_ENGINE == 'chromium':
+        pinned = [e for e in cands if (e.get('version') or '').startswith('157.0.8103')]
+        if pinned:
+            best = pinned[0]
+            log(f'  motor Silent: {best.get("name")} (v{best.get("version")}) [pineado 157 — la 160 la detecta TM]')
+            return best['id']
     best = max(cands, key=lambda e: _version_key(e.get('version')))
     log(f'  motor Silent: {best.get("name")} (v{best.get("version")})')
     return best['id']
