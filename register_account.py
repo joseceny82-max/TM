@@ -606,6 +606,7 @@ def open_profile(country: str, burned: set, run: RunState) -> tuple[BrowserConte
                 log(f'  ⚠ HTTP pre-check detectó bot_block — blacklist IP {prof.get("ip")} y abortar', level='WARN')
                 try: save_used_ip(prof['ip'], f'bot_block_pre_check_{run.run_id}')
                 except Exception: pass
+                _country_strike_bump(prof.get('ip'), run.run_id)
                 try: bo._close_profile_clean(run.env_id, run.port, run.profile)
                 except Exception: pass
                 try: _release_active_start(run.env_id)
@@ -2854,11 +2855,82 @@ def _proxy_url(user: str, pwd: str, host: str, port, proxy_type: int = 0) -> str
 
 USED_PROXY_IDS_PATH = os.path.join(RUNS_DIR, 'used_proxy_ids.json')
 BURNED_SUBNETS_PATH = os.path.join(RUNS_DIR, 'burned_subnets24.json')
+COUNTRY_STRIKES_PATH = os.path.join(RUNS_DIR, 'bot_countries.json')
 
 # Cooldown (horas) tras el que una /24 quemada se considera recuperada.
 SUBNET24_BURN_TTL_H = 48
 # Nº de strikes (bot_block en la misma /24) necesarios para excluir la subred.
 SUBNET24_BURN_STRIKES = 2
+# Strikes por PAÍS de salida del proxy: si TM marca "herramientas
+# automatizadas"/bot_block en 2+ ocasiones desde el mismo país de salida, se
+# deja de aceptar ese país durante el cooldown. El pool quantum es mixto UE
+# y TM no tolera por igual a todos (p. ej. FR/DE queman rápido).
+COUNTRY_STRIKE_MAX = 2
+COUNTRY_STRIKE_TTL_H = 24
+_IP_CC_CACHE_MAX = 800
+
+
+def _country_strikes_load() -> dict:
+    try:
+        with open(COUNTRY_STRIKES_PATH, encoding='utf-8') as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _country_strike_blocked(cc: str) -> bool:
+    if not cc:
+        return False
+    d = _country_strikes_load().get('strikes', {}).get(cc.upper())
+    if not d:
+        return False
+    if d.get('n', 0) < COUNTRY_STRIKE_MAX:
+        return False
+    try:
+        last = datetime.fromisoformat(str(d.get('last')).replace('Z', '+00:00'))
+        age_h = (datetime.now(timezone.utc) - last).total_seconds() / 3600
+    except ValueError:
+        return True
+    return age_h < COUNTRY_STRIKE_TTL_H
+
+
+def _country_strike_bump(ip: str, run_id: str) -> None:
+    """Suma un strike al país de salida de esta IP (registrado al crear perfil)."""
+    try:
+        d = _country_strikes_load()
+        cc = (d.get('ip_cc', {}) or {}).get(ip)
+        if not cc:
+            return
+        cc = cc.upper()
+        st = d.setdefault('strikes', {}).setdefault(cc, {'n': 0, 'last': ''})
+        st['n'] = int(st.get('n', 0)) + 1
+        st['last'] = datetime.now(timezone.utc).isoformat()
+        tmp = COUNTRY_STRIKES_PATH + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(d, f)
+        os.replace(tmp, COUNTRY_STRIKES_PATH)
+        log(f'  ⚠ país de salida {cc}: strike {st["n"]}/{COUNTRY_STRIKE_MAX} por bot_block')
+    except Exception as e:
+        log(f'  ⚠ country strike err (no fatal): {e}')
+
+
+def _country_strike_note_ip(ip: str, cc: str) -> None:
+    """Registra ip→país (para poder sumar el strike cuando falle el intento)."""
+    if not ip or not cc:
+        return
+    try:
+        d = _country_strikes_load()
+        cache = d.setdefault('ip_cc', {})
+        cache[ip] = cc.upper()
+        while len(cache) > _IP_CC_CACHE_MAX:
+            cache.pop(next(iter(cache)))
+        tmp = COUNTRY_STRIKES_PATH + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(d, f)
+        os.replace(tmp, COUNTRY_STRIKES_PATH)
+    except Exception:
+        pass
+
 
 
 def _burn_subnet24(ip: str, run_id: str) -> None:
@@ -3158,10 +3230,13 @@ def _create_silent_profile(country: str = 'ES', max_tries: int = 6) -> Optional[
         # EU y la mayoría no sale por ES; TM no exige IP española — antes solo
         # se aceptaba ES y se descartaba casi todo el pool).
         if (not env_id or (cc or '').upper() not in SILENT_OK_EXIT_COUNTRIES
-                or not ip or ip in used_ips
+                or _country_strike_blocked(cc) or not ip or ip in used_ips
                 or is_subnet24_burned(ip) or bad_asn):
-            log(f'  · {name} descartado (ip={ip} pais={cc}' + (f' asn={bad_asn} vetado' if bad_asn else '') + ')')
+            log(f'  · {name} descartado (ip={ip} pais={cc}'
+                + (f' pais-vetado(strikes)' if _country_strike_blocked(cc) else '')
+                + (f' asn={bad_asn} vetado' if bad_asn else '') + ')')
             continue
+        _country_strike_note_ip(ip, cc)
         with se._pick_lock:
             se._active_profiles.add(name)
         log(f'  + perfil Silent {name} proxy={px["id"]} ip={ip} ({(info or {}).get("org", "")})')
@@ -3607,6 +3682,7 @@ def _attempt_browser_flow(user: UserRow, run: RunState, burned_acc: set) -> dict
                 log(f'  🚫 IP {run.ip} blacklisteada por bot_block — no se reusará en otro perfil')
             except Exception: pass
             _burn_subnet24(run.ip, run.run_id)
+            _country_strike_bump(run.ip, run.run_id)
         raise
 
 
