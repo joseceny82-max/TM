@@ -2875,8 +2875,8 @@ SUBNET24_BURN_STRIKES = 2
 # automatizadas"/bot_block en 2+ ocasiones desde el mismo país de salida, se
 # deja de aceptar ese país durante el cooldown. El pool quantum es mixto UE
 # y TM no tolera por igual a todos (p. ej. FR/DE queman rápido).
-COUNTRY_STRIKE_MAX = 2
-COUNTRY_STRIKE_TTL_H = 24
+COUNTRY_STRIKE_MAX = 12
+COUNTRY_STRIKE_TTL_H = 6
 _IP_CC_CACHE_MAX = 800
 
 
@@ -3176,8 +3176,9 @@ def _silent_set_spain_locale(se, env_id: str) -> None:
 
 
 def _silent_browser_ip(port: int) -> Optional[dict]:
-    """IP/país de salida vistos DESDE el navegador del perfil (Silent no expone
-    las credenciales del proxy, así que no se puede probar con requests)."""
+    """IP/país de salida vistos DESDE el navegador del perfil. Verificación
+    final; el pre-check HTTP (_silent_http_ip_check) descarta antes los
+    proxies obvios para no abrir ventana por cada candidato."""
     from playwright.sync_api import sync_playwright
     v = requests.get(f'http://127.0.0.1:{port}/json/version', timeout=10).json()
     with sync_playwright() as pw:
@@ -3203,6 +3204,112 @@ def _silent_browser_ip(port: int) -> Optional[dict]:
 # está vetado real (pais-vetado / subredes quemadas / ASN vetados).
 _silent_pool_exhaust_streak = 0
 SILENT_POOL_BREAKER_MAX = 2
+
+
+# ── Pre-check HTTP del proxy (sin abrir navegador) ──
+# Silent NO expone user/pass del proxy por su API (GET /v1/proxies solo da
+# hasCredentials). Las credenciales se recuperan en LOCAL: Silent guarda los
+# proxies en %APPDATA%\silent\data\db\proxies.json con la contraseña cifrada
+# AES-256-GCM ("v1:<iv>:<tag>:<data>") bajo una clave maestra de
+# %APPDATA%\silent\data\.secret.key, que a su vez está envuelta por
+# safeStorage de Electron ("SLNTK1" + "v10"+AES-GCM con la clave de
+# os_crypt.encrypted_key de %APPDATA%\silent\Local State, protegida por DPAPI
+# de la cuenta de Windows). Todo se abre con la propia cuenta de usuario, así
+# que descartar aquí NO es un bypass de seguridad: cualquier proceso de este
+# usuario puede hacerlo.
+_silent_secret_key_cache = None
+
+
+def _silent_secret_key():
+    """Clave maestra (32 bytes) de Silent para descifrar passwords de proxy.
+    None si no se puede obtener (pywin32 sin instalar, datos movidos, etc.) —
+    en ese caso el pre-check se desactiva y se vuelve al comportamiento
+    anterior (verificar solo con navegador)."""
+    global _silent_secret_key_cache
+    if _silent_secret_key_cache is not None:
+        return _silent_secret_key_cache or None
+    key = None
+    try:
+        import base64 as _b64
+        import win32crypt
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        appdata = os.environ.get('APPDATA')
+        ls = json.load(open(os.path.join(appdata, 'silent', 'Local State'),
+                            encoding='utf-8'))
+        blob = _b64.b64decode(ls['os_crypt']['encrypted_key'])
+        if blob[:5] == b'DPAPI':
+            blob = blob[5:]
+        aes_key = win32crypt.CryptUnprotectData(blob, None, None, None, 0)[1]
+        raw = open(os.path.join(appdata, 'silent', 'data', '.secret.key'),
+                   'rb').read()
+        if raw[:6] == b'SLNTK1':
+            raw = raw[6:]
+        if raw[:3] == b'v10':
+            plain = AESGCM(aes_key).decrypt(raw[3:15], raw[15:], None)
+            # safeStorage guardó la clave en base64 (ver llavero.ts de Silent).
+            key = _b64.b64decode(plain)
+        else:
+            key = raw
+        if len(key) != 32:
+            key = None
+    except Exception as e:
+        log(f'  ⚠ pre-check http desactivado: no se pudo abrir la clave de '
+            f'Silent ({type(e).__name__}: {str(e)[:80]})')
+        key = None
+    _silent_secret_key_cache = key or False
+    return key or None
+
+
+def _silent_proxy_cred_map() -> dict:
+    """{proxy_id: (user, pass) en claro} leyendo el db local de Silent.
+    {} si no hay clave maestra o no se puede leer el fichero (pre-check off)."""
+    key = _silent_secret_key()
+    if not key:
+        return {}
+    try:
+        import base64 as _b64
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        appdata = os.environ.get('APPDATA')
+        path = os.path.join(appdata, 'silent', 'data', 'db', 'proxies.json')
+        with open(path, encoding='utf-8') as f:
+            items = json.load(f)
+        out = {}
+        gcm = AESGCM(key)
+        for p in items:
+            user, pw = p.get('username') or '', p.get('password') or ''
+            if not (user and pw):
+                continue
+            if pw.startswith('v1:'):
+                try:
+                    _, iv, tag, data = pw.split(':')
+                    pw = gcm.decrypt(_b64.b64decode(iv),
+                                     _b64.b64decode(data) + _b64.b64decode(tag),
+                                     None).decode()
+                except Exception:
+                    continue
+            out[p.get('id')] = (user, pw)
+        return out
+    except Exception as e:
+        log(f'  ⚠ pre-check http: no se pudo leer proxies.json de Silent '
+            f'({type(e).__name__}: {str(e)[:80]})')
+        return {}
+
+
+def _silent_http_ip_check(px: dict, creds: tuple,
+                          timeout: int = 8) -> Optional[dict]:
+    """IP/país/org de salida del proxy vía requests (sin navegador).
+    Devuelve el dict de ipinfo.io o None si no fue verificable (error de red,
+    timeout, 407/402 del gateway...). Un None NO debe descartar el proxy por
+    sí solo: solo significa 'probar con navegador como antes'."""
+    user, pw = creds
+    url = _proxy_url(user, pw, px['host'], int(px['port']),
+                     2 if str(px.get('protocol') or '').lower() == 'socks5' else 0)
+    r = requests.get('https://ipinfo.io/json',
+                     proxies={'http': url, 'https': url}, timeout=timeout)
+    if r.status_code != 200:
+        return None
+    d = r.json()
+    return {'ip': d.get('ip'), 'country': d.get('country'), 'org': d.get('org')}
 
 
 def _create_silent_profile(country: str = 'ES', max_tries: int = 6) -> Optional[dict]:
@@ -3232,6 +3339,9 @@ def _create_silent_profile(country: str = 'ES', max_tries: int = 6) -> Optional[
     random.shuffle(cands)
     log(f'  proxies "{SILENT_PROXY_HOST}" sin usar en Silent: {len(cands)}')
     engine_id = _silent_engine_id(se)
+    cred_map = _silent_proxy_cred_map()  # {} si el pre-check http no está disponible
+    if cred_map:
+        log(f'  pre-check http activo ({len(cred_map)} proxies con credenciales)')
     discarded = 0  # métrica de desperdicio: descartados por veto tras gastar el proxy
     for px in cands[:max_tries]:
         # Se marca usado ANTES de arrancar el navegador y se guarda inmediatamente:
@@ -3240,6 +3350,39 @@ def _create_silent_profile(country: str = 'ES', max_tries: int = 6) -> Optional[
         # subred/ASN) queda igualmente gastado. No mover este save fuera del bucle.
         used_ids.add(px['id'])
         _save_used_proxy_ids(used_ids)
+        # Pre-check HTTP: descartar el proxy quemado/vetado SIN abrir navegador
+        # (~1s de requests en vez de abrir+arrancar+ipinfo+cerrar una ventana).
+        creds = cred_map.get(px['id'])
+        precheck = None
+        precheck_err = ''
+        if creds:
+            try:
+                precheck = _silent_http_ip_check(px, creds)
+            except Exception as e:
+                precheck = None  # no verificable → se prueba con navegador
+                precheck_err = str(e)
+        # 402/407 del gateway: rechazo DEFINITIVO del proxy (sin salida / creds
+        # caducadas), no ruido de red — descartar sin abrir navegador. Timeout
+        # u otros errores de red siguen yendo al navegador.
+        if precheck_err and ('402' in precheck_err or '407' in precheck_err):
+            discarded += 1
+            log(f'  · {px["id"]} descartado (pre-check http gateway '
+                f'rechaza: {"402" if "402" in precheck_err else "407"})')
+            continue
+        if precheck:
+            ip0 = precheck.get('ip')
+            cc0 = precheck.get('country')
+            org0 = precheck.get('org') or ''
+            bad0 = next((a for a in SILENT_BLOCKED_ASNS
+                         if org0.upper().startswith(a)), None)
+            if ((cc0 or '').upper() not in SILENT_OK_EXIT_COUNTRIES
+                    or _country_strike_blocked(cc0) or not ip0 or ip0 in used_ips
+                    or is_subnet24_burned(ip0) or bad0):
+                discarded += 1
+                log(f'  · {px["id"]} descartado (pre-check http ip={ip0} pais={cc0}'
+                    + (f' pais-vetado(strikes)' if _country_strike_blocked(cc0) else '')
+                    + (f' asn={bad0} vetado' if bad0 else '') + ')')
+                continue
         name = f'TM-{country.upper()}-{random.randint(100000, 999999)}'
         env_id = None
         info = None
@@ -3257,6 +3400,12 @@ def _create_silent_profile(country: str = 'ES', max_tries: int = 6) -> Optional[
             if env_id:
                 try: se._post(f'/v1/profiles/{env_id}/close', timeout=30)
                 except Exception: pass
+        # El navegador manda: si dio info, es la verificación final (puede
+        # diferir del pre-check); si no dio info, se retira lo del pre-check.
+        if not info and precheck:
+            log(f'  ⚠ navegador sin ipinfo en {name} — se acepta el pre-check '
+                f'(ip={precheck.get("ip")})', level='WARN')
+        info = info or precheck
         ip = (info or {}).get('ip')
         cc = (info or {}).get('country')
         org = (info or {}).get('org') or ''
@@ -3460,7 +3609,7 @@ def _with_plantilla_lock(fn, *args, **kwargs):
     log('  ⚠ plantilla lock timeout — proceeding sin lock (riesgo race)')
     return fn(*args, **kwargs)
 FLAKY_THRESHOLD = 3              # tras 3 fallos consecutivos → flaky_archive
-INNER_RETRY_MAX = 3              # reintentos dentro del mismo run con perfiles distintos
+INNER_RETRY_MAX = 1              # cosecha paciente: 1 solo intento por run (cada retry quema IPs)
 
 # Errores que indican TM bloqueó silenciosamente / proxy malo / browser flaky.
 # NO archivar como abandoned, son transient.
