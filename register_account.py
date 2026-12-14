@@ -495,13 +495,23 @@ def open_profile(country: str, burned: set, run: RunState) -> tuple[BrowserConte
     burned_local = set(burned)
     prof = port = None
     real_ip = None
+    global _pool_exhaust_streak_open
+    _pool_exhaust_streak_open = 0
     for attempt in range(10):
         # ATÓMICO bajo lock: pick + claim en burned_profiles.json — evita race condition
         # entre procesos paralelos que pickeaban el mismo P-XXXXX.
         prof = _with_profile_pick_lock(_pick_and_claim_profile, country, burned_local)
         if not prof:
+            # Back-off creciente cuando la causa es pool agotado (Silent): frenar
+            # el patrón abrir/cerrar ventanas en bucle entre reintentos del caller.
+            _pool_exhaust_streak_open += 1
+            wait = (5, 15)[min(_pool_exhaust_streak_open - 1, 1)]
+            log(f'  ⏳ pool agotado — back-off {wait}s antes de fallar el intento '
+                f'(racha {_pool_exhaust_streak_open})', level='WARN')
+            time.sleep(wait)
             raise RuntimeError('no hay ningún perfil disponible — '
                                'comprueba MoreLogin desktop / proxies.')
+        _pool_exhaust_streak_open = 0
         burned_local.add(prof['profile'])  # propagar al set local del proceso
         candidate_port = bo._start_profile(prof['env_id'])
         if not candidate_port:
@@ -3071,10 +3081,11 @@ def _dismiss_ketch_consent(page):
         log(f'  ⚠ consentimiento Ketch: {type(e).__name__}: {str(e)[:80]}')
 
 
-# Motor del navegador en Silent: 'chromium' (por defecto desde 2026-11-08, PROHIBIDO
-# volver a Brave salvo orden expresa — A/B: Chromium 4/4 en 6 min, Brave se caía y
-# tardaba 600s+), 'chrome', 'edge', 'opera' o un engineId 'eng_...'.
-SILENT_ENGINE = os.environ.get('TM_SILENT_ENGINE', 'chromium').strip().lower()
+# Motor del navegador en Silent: 'brave' (por defecto desde 2026-12-14 — ORDEN
+# EXPRESA del usuario; antes estuvo vetado por un A/B de noviembre, pero con la
+# detección de automatización del Chromium gestionado 157/160 se vuelve a Brave
+# de Silent), 'chromium', 'chrome', 'edge', 'opera' o un engineId 'eng_...'.
+SILENT_ENGINE = os.environ.get('TM_SILENT_ENGINE', 'brave').strip().lower()
 # Operadores cuyas IPs TM bloquea siempre ("Su sesión se ha suspendido"):
 # AS200845 Avatel — 3 de 3 perfiles bloqueados el 2026-11-07.
 SILENT_BLOCKED_ASNS = tuple(a.strip().upper() for a in
@@ -3185,11 +3196,30 @@ def _silent_browser_ip(port: int) -> Optional[dict]:
     return json.loads(txt[txt.find('{'):txt.rfind('}') + 1])
 
 
+# Circuit breaker anti bucle abrir/cerrar: cuenta llamadas consecutivas de
+# _create_silent_profile que agotaron todos los candidatos sin éxito. Tras
+# SILENT_POOL_BREAKER_MAX consecutivas, la siguiente devuelve None en frío
+# (sin crear perfiles) para frenar el martilleo de ventanas cuando el pool
+# está vetado real (pais-vetado / subredes quemadas / ASN vetados).
+_silent_pool_exhaust_streak = 0
+SILENT_POOL_BREAKER_MAX = 2
+
+
 def _create_silent_profile(country: str = 'ES', max_tries: int = 6) -> Optional[dict]:
     """Perfil Silent NUEVO por registro, con un proxy (SILENT_PROXY_HOST) no usado.
-    Se abre una vez para comprobar desde el navegador que sale por el país pedido;
-    el proxy queda marcado como usado (una IP por cuenta) aunque se descarte."""
+    Se abre una vez para comprobar desde el navegador que sale por el país pedido.
+    El proxy se marca como usado ANTES de probarlo (save inmediato) para evitar
+    colisiones entre procesos paralelos que pickearían el mismo id; eso significa
+    que los descartados por veto también quedan gastados — aceptado a propósito
+    (la alternativa, save diferido, reintroduciría la race entre procesos)."""
+    global _silent_pool_exhaust_streak
     se = bo
+    if _silent_pool_exhaust_streak >= SILENT_POOL_BREAKER_MAX:
+        log('  🚫 pool agotado real — no martillear '
+            f'({SILENT_POOL_BREAKER_MAX + 1} llamadas consecutivas sin candidato válido). '
+            'Fallo rápido del intento; revisar strikes de país / subredes / ASN vetados.',
+            level='ERROR')
+        return None
     used_ids = _load_used_proxy_ids()
     used_ips = load_used_ips()
     cands = [p for p in se._get('/v1/proxies')
@@ -3202,7 +3232,12 @@ def _create_silent_profile(country: str = 'ES', max_tries: int = 6) -> Optional[
     random.shuffle(cands)
     log(f'  proxies "{SILENT_PROXY_HOST}" sin usar en Silent: {len(cands)}')
     engine_id = _silent_engine_id(se)
+    discarded = 0  # métrica de desperdicio: descartados por veto tras gastar el proxy
     for px in cands[:max_tries]:
+        # Se marca usado ANTES de arrancar el navegador y se guarda inmediatamente:
+        # el save inmediato es lo que evita que dos procesos paralelos prueben el
+        # mismo proxy. Coste aceptado: un candidato descartado por veto (pais/strikes/
+        # subred/ASN) queda igualmente gastado. No mover este save fuera del bucle.
         used_ids.add(px['id'])
         _save_used_proxy_ids(used_ids)
         name = f'TM-{country.upper()}-{random.randint(100000, 999999)}'
@@ -3232,17 +3267,22 @@ def _create_silent_profile(country: str = 'ES', max_tries: int = 6) -> Optional[
         if (not env_id or (cc or '').upper() not in SILENT_OK_EXIT_COUNTRIES
                 or _country_strike_blocked(cc) or not ip or ip in used_ips
                 or is_subnet24_burned(ip) or bad_asn):
+            discarded += 1
             log(f'  · {name} descartado (ip={ip} pais={cc}'
                 + (f' pais-vetado(strikes)' if _country_strike_blocked(cc) else '')
                 + (f' asn={bad_asn} vetado' if bad_asn else '') + ')')
             continue
+        _silent_pool_exhaust_streak = 0
         _country_strike_note_ip(ip, cc)
         with se._pick_lock:
             se._active_profiles.add(name)
         log(f'  + perfil Silent {name} proxy={px["id"]} ip={ip} ({(info or {}).get("org", "")})')
         return {'profile': name, 'env_id': env_id, 'ip': ip, 'proxy_id': px['id'],
                 'verified': True}
-    log('  ⚠ ningún proxy Silent válido tras los intentos')
+    log(f'  ⚠ ningún proxy Silent válido tras los intentos'
+        + (f' (desperdicio: {discarded}/{min(len(cands), max_tries)} descartados por veto)'
+           if discarded else ''))
+    _silent_pool_exhaust_streak += 1
     return None
 
 
