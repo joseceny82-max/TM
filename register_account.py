@@ -635,10 +635,9 @@ def open_profile(country: str, burned: set, run: RunState) -> tuple[BrowserConte
     log(f'  warmer ok={warm.get("ok")} cookies={len(warm.get("cookies") or {})}')
     run.stage_done('cookie_warming', {'ok': bool(warm.get('ok')), 'count': len(warm.get('cookies') or {})})
 
-    # connect playwright
-    v = requests.get(f'http://127.0.0.1:{port}/json/version', timeout=8).json()
+    # connect playwright (handle: int=puerto CDP chromium/brave, str=ws camoufox)
     pw = sync_playwright().start()
-    b = pw.chromium.connect_over_cdp(v['webSocketDebuggerUrl'])
+    b = _pw_connect(pw, port)
     ctx = b.contexts[0]
     ctx.add_init_script("""
       if (window.Notification) { Notification.requestPermission = () => Promise.resolve('denied');
@@ -3123,7 +3122,11 @@ def _dismiss_ketch_consent(page):
 # EXPRESA del usuario; antes estuvo vetado por un A/B de noviembre, pero con la
 # detección de automatización del Chromium gestionado 157/160 se vuelve a Brave
 # de Silent), 'chromium', 'chrome', 'edge', 'opera' o un engineId 'eng_...'.
-SILENT_ENGINE = os.environ.get('TM_SILENT_ENGINE', 'brave').strip().lower()
+# OJO: no hacer .lower() del valor completo — los engineId son case-sensitive
+# (eng_iDdARyv00sHo en minúscula crea un perfil con motor inexistente y /open
+# falla con 500 "El perfil no tiene motor asignado"). Se normaliza solo para
+# las comparaciones de marca.
+SILENT_ENGINE = os.environ.get('TM_SILENT_ENGINE', 'brave').strip()
 # Operadores cuyas IPs TM bloquea siempre ("Su sesión se ha suspendido"):
 # AS200845 Avatel — 3 de 3 perfiles bloqueados el 2026-11-07.
 SILENT_BLOCKED_ASNS = tuple(a.strip().upper() for a in
@@ -3142,17 +3145,17 @@ def _silent_engine_id(se):
     TM como automatización ("herramientas automatizadas") y bloquea el envío
     del SMS. Override: TM_SILENT_ENGINE=eng_... o =max para volver al último.
     """
-    if SILENT_ENGINE.startswith('eng_'):
-        return SILENT_ENGINE
+    if SILENT_ENGINE.lower().startswith('eng_'):
+        return SILENT_ENGINE  # verbatim: los engineId son case-sensitive
     engines = se._get('/v1/engines') or []
-    if SILENT_ENGINE == 'chromium':
+    if SILENT_ENGINE.lower() == 'chromium':
         cands = [e for e in engines if e.get('kind') == 'managed-chromium']
     else:
-        cands = [e for e in engines if (e.get('brand') or '').lower() == SILENT_ENGINE]
+        cands = [e for e in engines if (e.get('brand') or '').lower() == SILENT_ENGINE.lower()]
     if not cands:
         log(f'  ⚠ motor Silent "{SILENT_ENGINE}" no disponible; uso el de por defecto')
         return None
-    if SILENT_ENGINE == 'chromium':
+    if SILENT_ENGINE.lower() == 'chromium':
         pinned = [e for e in cands if (e.get('version') or '').startswith('157.0.8103')]
         if pinned:
             best = pinned[0]
@@ -3213,14 +3216,26 @@ def _silent_set_spain_locale(se, env_id: str) -> None:
     r.raise_for_status()
 
 
+def _pw_connect(pw, handle):
+    """Conecta Playwright al navegador del perfil Silent según el tipo de handle
+    que devolvió silent_engine._start_profile:
+      - int  -> puerto CDP (Chromium/Brave): connect_over_cdp vía /json/version.
+      - str  -> wsEndpoint Playwright (Camoufox/Firefox, que no habla CDP):
+                pw.firefox.connect(ws). Requiere playwright>=1.59 en el cliente
+                (Silent 1.63 rechaza clientes 1.58 con HTTP 428)."""
+    if isinstance(handle, int):
+        v = requests.get(f'http://127.0.0.1:{handle}/json/version', timeout=8).json()
+        return pw.chromium.connect_over_cdp(v['webSocketDebuggerUrl'])
+    return pw.firefox.connect(handle)
+
+
 def _silent_browser_ip(port: int) -> Optional[dict]:
     """IP/país de salida vistos DESDE el navegador del perfil. Verificación
     final; el pre-check HTTP (_silent_http_ip_check) descarta antes los
     proxies obvios para no abrir ventana por cada candidato."""
     from playwright.sync_api import sync_playwright
-    v = requests.get(f'http://127.0.0.1:{port}/json/version', timeout=10).json()
     with sync_playwright() as pw:
-        b = pw.chromium.connect_over_cdp(v['webSocketDebuggerUrl'])
+        b = _pw_connect(pw, port)
         ctx = b.contexts[0] if b.contexts else b.new_context()
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         page.goto('https://ipinfo.io/json', timeout=30000)
