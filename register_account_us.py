@@ -623,24 +623,24 @@ def email_otp_us(page: Page, user: ra.UserRow, run: ra.RunState) -> bool:
                 run.stage_done('email_otp_us', {'otp': otp, 'pasted': False,
                                                 'diag': diag[-10:]})
                 return False
-            # VERIFICACIÓN POST-VERIFY: TM debe confirmar que el email quedó
-            # verificado. Fallo visible → 1 reintento (re-pegado + confirm);
-            # persistencia → email_verified=False.
-            conf = _confirm_outcome(page, r'email (was )?verified|verified.{0,40}email|'
-                                          r'you.?re (all )?set|thank you|confirmed')
-            _mini_diag(page, 'email_confirm', conf)
-            if conf is False:
-                log('  ⚠ TM rechazó el OTP email — reintento 1 vez')
-                inp_r = _find_input_us(page, otp_sels, timeout_ms=4000)
+            # VERIFICACIÓN AUTORITATIVA: reload y comprobar que la sección de
+            # email YA NO tiene badge REQUIRED. Si persiste: 1 reintento del
+            # factor completo (re-pegado + confirm + reload + recheck).
+            page.wait_for_timeout(3000)
+            verified = _reload_factor_verified(page, 'email')
+            if verified is False:
+                log('  ⚠ email sigue REQUIRED tras verify — reintento 1 vez')
+                inp_r = _find_input_us(page, otp_sels, timeout_ms=6000)
                 if inp_r and ra.paste_otp_robust(page, inp_r, otp, label='email-OTP(retry)'):
                     page.wait_for_timeout(500)
                     ra.js_click(page, r'verify code|verify my email|verify|confirm',
                                 exact=True)
-                    conf = _confirm_outcome(page, r'email (was )?verified|verified.{0,40}email|'
-                                                  r'you.?re (all )?set|thank you|confirmed')
-                    _mini_diag(page, 'email_confirm_retry', conf)
-            if conf is False:
-                log('  ❌ TM rechazó el OTP email tras reintento — email_verified=False')
+                    page.wait_for_timeout(3000)
+                    verified = _reload_factor_verified(page, 'email')
+                else:
+                    log('  ⚠ input OTP email no disponible para el reintento')
+            if verified is False:
+                log('  ❌ email sigue REQUIRED tras reload+reintento — email_verified=False')
                 run.stage_done('email_otp_us', {'otp': otp, 'pasted': True,
                                                 'confirmed': False, 'diag': diag[-10:]})
                 return False
@@ -763,26 +763,28 @@ def _dump_ui_state(page: Page, label: str):
         log(f'  ⚠ diag err: {str(e)[:80]}')
 
 
-_FAIL_SIGNAL_RE = r'invalid code|incorrect|try again|c[oó]digo (no v[aá]lido|incorrecto)|int[eé]ntalo|not valid'
-
-
-def _confirm_outcome(page: Page, ok_res: str, wait_s: int = 10) -> Optional[bool]:
-    """Espera hasta wait_s y clasifica el resultado de una confirmación:
-    True = señal de éxito en innerText, False = señal de fallo, None = sin
-    señal (se asume éxito por ausencia de fallo)."""
-    deadline = time.time() + wait_s
-    while time.time() < deadline:
-        try:
-            body = (page.evaluate('()=>document.body.innerText') or '')[:3000]
-        except Exception:
-            body = ''
-        low = body.lower()
-        if re.search(_FAIL_SIGNAL_RE, low):
-            return False
-        if re.search(ok_res, low):
-            return True
-        time.sleep(1)
-    return None
+def _reload_factor_verified(page: Page, kind: str) -> Optional[bool]:
+    """Criterio AUTORITATIVO de verificación (lección 15-dic: el innerText
+    post-confirm mentía — la página volvía a ALMOST THERE con badge REQUIRED):
+    reload → 3s → ¿la sección del factor sigue con badge 'REQUIRED'?
+    kind: 'phone' | 'email'. Devuelve True (SIN REQUIRED = verificado de verdad),
+    False (sigue REQUIRED), None (indeterminable). Mini-diag siempre."""
+    try:
+        page.reload(wait_until='domcontentloaded', timeout=30000)
+    except Exception as e:
+        log(f'  ⚠ reload err (no fatal): {str(e)[:80]}')
+        return None
+    page.wait_for_timeout(3000)
+    try:
+        body = (page.evaluate('()=>document.body.innerText') or '')[:4000]
+    except Exception:
+        return None
+    low = body.lower()
+    word = r'phone|number|tel' if kind == 'phone' else r'email'
+    required = bool(re.search(rf'{word}[\s\S]{{0,250}}?required', low)) or \
+               bool(re.search(rf'required[\s\S]{{0,250}}?{word}', low))
+    _mini_diag(page, f'reload_{kind}', 'no_required(OK)' if not required else 'STILL_REQUIRED')
+    return not required
 
 
 def _mini_diag(page: Page, label: str, outcome):
@@ -986,30 +988,29 @@ def phone_us(page: Page, user: ra.UserRow, run: ra.RunState) -> Optional[dict]:
                     (code_inp2 or code_inp).press('Enter')
                     log('  ✓ fallback: Enter en input SMS')
                 except Exception: pass
-            # VERIFICACIÓN POST-CONFIRM: TM debe aceptar el código. Fallo visible
-            # → 1 reintento si el input sigue visible; persistencia → verified=False.
-            conf = _confirm_outcome(page, r'code (was )?verified|number (was )?added|'
-                                          r'phone.{0,40}verified|confirmed|thank you')
-            _mini_diag(page, 'phone_confirm', conf)
-            if conf is False:
-                log('  ⚠ TM rechazó el código — reintento 1 vez si el input sigue visible')
-                inp_r = _find_input_us(page, code_sels, timeout_ms=4000)
-                if inp_r:
-                    if _human_type_verified(inp_r, code, 'SMS-OTP (retry)'):
-                        page.wait_for_timeout(500)
-                        ra.js_click(page, r'confirm code|verify code|confirm|verify',
-                                    exact=True)
-                        conf = _confirm_outcome(page, r'code (was )?verified|number (was )?added|'
-                                                  r'phone.{0,40}verified|confirmed|thank you')
-                        _mini_diag(page, 'phone_confirm_retry', conf)
+            # VERIFICACIÓN AUTORITATIVA POST-CONFIRM: reload y comprobar que la
+            # sección de teléfono YA NO tiene badge REQUIRED. Si persiste:
+            # 1 reintento completo (el código anterior puede seguir válido).
+            page.wait_for_timeout(3000)
+            verified = _reload_factor_verified(page, 'phone')
+            if verified is False:
+                log('  ⚠ teléfono sigue REQUIRED tras confirm — reintento 1 vez')
+                inp_r = _find_input_us(page, code_sels, timeout_ms=6000)
+                if inp_r and _human_type_verified(inp_r, code, 'SMS-OTP (retry)'):
+                    page.wait_for_timeout(500)
+                    ra.js_click(page, r'confirm code|verify code|confirm|verify',
+                                exact=True)
+                    page.wait_for_timeout(3000)
+                    verified = _reload_factor_verified(page, 'phone')
                 else:
-                    log('  ⚠ input código ya no visible tras rechazo')
-            if conf is False:
-                log('  ❌ TM rechazó el código tras reintento — phone_verified=False')
+                    log('  ⚠ input código no disponible para el reintento')
+            if verified is False:
+                log('  ❌ teléfono sigue REQUIRED tras reload+reintento — '
+                    'phone_verified=False (log honesto)')
                 run.phone_attempts.append({'cycle': cycle, 'order_id': order_id,
                                            'phone': phone_full, 'result': 'code_rejected',
                                            'code': code})
-                run.stage_done('phone_us', {'error': 'sms_code_rejected',
+                run.stage_done('phone_us', {'error': 'sms_still_required',
                                             'order_id': order_id, 'phone': phone_full})
                 return None
         if not ok_code:
@@ -1159,22 +1160,35 @@ def register_one_us(row_idx: int, *, override_first=None, override_last=None,
             except Exception as e:
                 log(f'  ⚠ update final err: {e}')
 
-        # 5) FINAL VISIBLE: navegar a /member (o home), screenshot final y pausa
-        #    para que el navegador visible llegue al final (el usuario lo mira).
+        # 5) FINAL VISIBLE: reload GLOBAL de confirmación (el último reload deja
+        #    la página en su estado real), screenshot DONE de ESE estado, y
+        #    navegación a /member SOLO si ambos factores quedaron verificados.
+        both_ok = bool(email_verified) and bool(phone_info)
         try:
+            page.reload(wait_until='domcontentloaded', timeout=30000)
+            page.wait_for_timeout(3000)
+        except Exception as e:
+            log(f'  ⚠ reload final err (no fatal): {str(e)[:80]}')
+        if both_ok:
             try:
                 page.goto('https://www.ticketmaster.com/member',
                           wait_until='domcontentloaded', timeout=20000)
             except Exception:
-                page.goto(HOME_URL, wait_until='domcontentloaded', timeout=20000)
+                try:
+                    page.goto(HOME_URL, wait_until='domcontentloaded', timeout=20000)
+                except Exception as e2:
+                    log(f'  ⚠ goto home err (no fatal): {str(e2)[:60]}')
             page.wait_for_timeout(5000)
+        else:
+            log(f'cuenta pendiente: email={bool(email_verified)} phone={bool(phone_info)}')
+        try:
             shot_dir = os.path.join(ra.RUNS_DIR, 'screenshots')
             os.makedirs(shot_dir, exist_ok=True)
             shot_path = os.path.join(shot_dir, f'{run.run_id}_DONE.png')
             page.screenshot(path=shot_path)
             log(f'  📸 screenshot final: {shot_path}')
         except Exception as e:
-            log(f'  ⚠ final visible err (no fatal): {str(e)[:80]}')
+            log(f'  ⚠ screenshot final err (no fatal): {str(e)[:80]}')
         log(f'🏁 CUENTA COMPLETA email_verified={email_verified} '
             f'phone_verified={bool(phone_info)} '
             f'phone={(phone_info or {}).get("phone")}')
@@ -1232,7 +1246,7 @@ def self_test() -> dict:
     for fn in ('open_profile_us', 'goto_signup_us', 'fill_signup_form_us',
                'email_otp_us', 'phone_us', 'save_account_us', 'register_one_us',
                '_verify_email_after_phone', '_send_code_us', '_dump_ui_state',
-               '_confirm_outcome', '_mini_diag'):
+               '_reload_factor_verified', '_mini_diag'):
         present = fn in globals() and callable(globals()[fn])
         out['checks'][f'fn:{fn}'] = present
         if not present:
