@@ -623,20 +623,17 @@ def email_otp_us(page: Page, user: ra.UserRow, run: ra.RunState) -> bool:
                 run.stage_done('email_otp_us', {'otp': otp, 'pasted': False,
                                                 'diag': diag[-10:]})
                 return False
-            # VERIFICACIÓN AUTORITATIVA: reload y comprobar que la sección de
-            # email YA NO tiene badge REQUIRED. Si persiste: 1 reintento del
-            # factor completo (re-pegado + confirm + reload + recheck).
-            page.wait_for_timeout(3000)
-            verified = _reload_factor_verified(page, 'email')
+            # VERIFICACIÓN AUTORITATIVA: espera 20s (asíncrono) + screenshot +
+            # reload + check REQUIRED. Si persiste: 1 reintento del factor completo.
+            verified = _wait_async_verify(page, run, 'email')
             if verified is False:
-                log('  ⚠ email sigue REQUIRED tras verify — reintento 1 vez')
+                log('  ⚠ email sigue REQUIRED tras verify+20s — reintento 1 vez')
                 inp_r = _find_input_us(page, otp_sels, timeout_ms=6000)
                 if inp_r and ra.paste_otp_robust(page, inp_r, otp, label='email-OTP(retry)'):
                     page.wait_for_timeout(500)
                     ra.js_click(page, r'verify code|verify my email|verify|confirm',
                                 exact=True)
-                    page.wait_for_timeout(3000)
-                    verified = _reload_factor_verified(page, 'email')
+                    verified = _wait_async_verify(page, run, 'email')
                 else:
                     log('  ⚠ input OTP email no disponible para el reintento')
             if verified is False:
@@ -761,6 +758,23 @@ def _dump_ui_state(page: Page, label: str):
         log(f'  · DIAG[{label}]: {json.dumps(diag, ensure_ascii=False)[:1500]}')
     except Exception as e:
         log(f'  ⚠ diag err: {str(e)[:80]}')
+
+
+def _wait_async_verify(page: Page, run: ra.RunState, kind: str) -> Optional[bool]:
+    """Tras Confirm Code / Verify My Email la verificación puede completarse de
+    forma ASÍNCRONA en el backend (evidencia 15-dic: la UI vuelve a ALMOST THERE
+    sin error pero REQUIRED sigue justo tras el confirm). Espera 20s con
+    screenshot intermedia, luego reload + check REQUIRED (criterio autoritativo)."""
+    try:
+        page.wait_for_timeout(20000)
+        shot_dir = os.path.join(ra.RUNS_DIR, 'screenshots')
+        os.makedirs(shot_dir, exist_ok=True)
+        shot_path = os.path.join(shot_dir, f'{run.run_id}_{kind}_wait.png')
+        page.screenshot(path=shot_path)
+        log(f'  📸 wait-async [{kind}]: {shot_path}')
+    except Exception as e:
+        log(f'  ⚠ wait-async screenshot err (no fatal): {str(e)[:70]}')
+    return _reload_factor_verified(page, kind)
 
 
 def _reload_factor_verified(page: Page, kind: str) -> Optional[bool]:
@@ -988,20 +1002,18 @@ def phone_us(page: Page, user: ra.UserRow, run: ra.RunState) -> Optional[dict]:
                     (code_inp2 or code_inp).press('Enter')
                     log('  ✓ fallback: Enter en input SMS')
                 except Exception: pass
-            # VERIFICACIÓN AUTORITATIVA POST-CONFIRM: reload y comprobar que la
-            # sección de teléfono YA NO tiene badge REQUIRED. Si persiste:
-            # 1 reintento completo (el código anterior puede seguir válido).
-            page.wait_for_timeout(3000)
-            verified = _reload_factor_verified(page, 'phone')
+            # VERIFICACIÓN AUTORITATIVA POST-CONFIRM: espera 20s (verificación
+            # asíncrona) + screenshot intermedia + reload y check de REQUIRED.
+            # Si persiste: 1 reintento completo (el código puede seguir válido).
+            verified = _wait_async_verify(page, run, 'phone')
             if verified is False:
-                log('  ⚠ teléfono sigue REQUIRED tras confirm — reintento 1 vez')
+                log('  ⚠ teléfono sigue REQUIRED tras confirm+20s — reintento 1 vez')
                 inp_r = _find_input_us(page, code_sels, timeout_ms=6000)
                 if inp_r and _human_type_verified(inp_r, code, 'SMS-OTP (retry)'):
                     page.wait_for_timeout(500)
                     ra.js_click(page, r'confirm code|verify code|confirm|verify',
                                 exact=True)
-                    page.wait_for_timeout(3000)
-                    verified = _reload_factor_verified(page, 'phone')
+                    verified = _wait_async_verify(page, run, 'phone')
                 else:
                     log('  ⚠ input código no disponible para el reintento')
             if verified is False:
@@ -1160,27 +1172,35 @@ def register_one_us(row_idx: int, *, override_first=None, override_last=None,
             except Exception as e:
                 log(f'  ⚠ update final err: {e}')
 
-        # 5) FINAL VISIBLE: reload GLOBAL de confirmación (el último reload deja
-        #    la página en su estado real), screenshot DONE de ESE estado, y
-        #    navegación a /member SOLO si ambos factores quedaron verificados.
-        both_ok = bool(email_verified) and bool(phone_info)
+        # 5) FINAL INCONDICIONAL: navegar siempre a /member (el estado real de la
+        #    sesión puede reflejarse solo fuera del interstitial), leer si hay
+        #    sesión iniciada, screenshot DONE de ESE estado y persistir
+        #    'member_accessible'.
+        member_accessible = False
         try:
-            page.reload(wait_until='domcontentloaded', timeout=30000)
-            page.wait_for_timeout(3000)
-        except Exception as e:
-            log(f'  ⚠ reload final err (no fatal): {str(e)[:80]}')
-        if both_ok:
+            page.goto('https://www.ticketmaster.com/member',
+                      wait_until='domcontentloaded', timeout=20000)
+        except Exception:
             try:
-                page.goto('https://www.ticketmaster.com/member',
-                          wait_until='domcontentloaded', timeout=20000)
-            except Exception:
-                try:
-                    page.goto(HOME_URL, wait_until='domcontentloaded', timeout=20000)
-                except Exception as e2:
-                    log(f'  ⚠ goto home err (no fatal): {str(e2)[:60]}')
-            page.wait_for_timeout(5000)
-        else:
-            log(f'cuenta pendiente: email={bool(email_verified)} phone={bool(phone_info)}')
+                page.goto(HOME_URL, wait_until='domcontentloaded', timeout=20000)
+            except Exception as e2:
+                log(f'  ⚠ goto member/home err (no fatal): {str(e2)[:60]}')
+        page.wait_for_timeout(8000)
+        try:
+            body = (page.evaluate('()=>document.body.innerText') or '')[:1500]
+            low = body.lower()
+            signed_out = ('sign in/register' in low
+                          or ('sign in' in low and 'sign out' not in low))
+            member_accessible = not signed_out
+            _mini_diag(page, 'member_state', f'member_accessible={member_accessible}')
+        except Exception as e:
+            log(f'  ⚠ member state read err (no fatal): {str(e)[:60]}')
+        if acc:
+            try:
+                am.account_manager.update_account(acc['id'],
+                                                  {'member_accessible': member_accessible})
+            except Exception as e:
+                log(f'  ⚠ update member_accessible err: {e}')
         try:
             shot_dir = os.path.join(ra.RUNS_DIR, 'screenshots')
             os.makedirs(shot_dir, exist_ok=True)
@@ -1189,9 +1209,9 @@ def register_one_us(row_idx: int, *, override_first=None, override_last=None,
             log(f'  📸 screenshot final: {shot_path}')
         except Exception as e:
             log(f'  ⚠ screenshot final err (no fatal): {str(e)[:80]}')
-        log(f'🏁 CUENTA COMPLETA email_verified={email_verified} '
-            f'phone_verified={bool(phone_info)} '
-            f'phone={(phone_info or {}).get("phone")}')
+        usable = (bool(email_verified) and bool(phone_info)) or member_accessible
+        log(f'🏁 FIN email_verified={email_verified} phone_verified={bool(phone_info)} '
+            f'member_accessible={member_accessible} usable={usable}')
         page.wait_for_timeout(8000)
 
         run.final = {'account_id': acc['id'] if acc else None,
@@ -1246,7 +1266,7 @@ def self_test() -> dict:
     for fn in ('open_profile_us', 'goto_signup_us', 'fill_signup_form_us',
                'email_otp_us', 'phone_us', 'save_account_us', 'register_one_us',
                '_verify_email_after_phone', '_send_code_us', '_dump_ui_state',
-               '_reload_factor_verified', '_mini_diag'):
+               '_reload_factor_verified', '_wait_async_verify', '_mini_diag'):
         present = fn in globals() and callable(globals()[fn])
         out['checks'][f'fn:{fn}'] = present
         if not present:
