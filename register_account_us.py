@@ -682,7 +682,10 @@ def save_account_us(user: ra.UserRow, phone_info: Optional[dict], run: ra.RunSta
         'phone_verified_at': (phone_info or {}).get('verified_at'),
         'address1': user.address1, 'city': user.city, 'state': user.state,
         'postal': user.postal, 'country': ACCOUNTS_COUNTRY,
-        'email': user.contact_email, 'email_password': user.contact_pwd,
+        # email = ALIAS de la fila (bug 16-dic: se guardaba la madre en 'email'
+        # y corrompía el campo para todo el sistema). La madre va aparte.
+        'email': user.email,
+        'icloud_mother': user.contact_email, 'email_password': user.contact_pwd,
         'morelogin_profile': run.profile, 'morelogin_env_id': run.env_id,
         'cookies_file': artifacts.get('cookies_file'),
         'storage_state_file': artifacts.get('state_file'),
@@ -787,6 +790,13 @@ def register_one_us(row_idx: int, *, override_first=None, override_last=None,
         except Exception as e:
             log(f'  ⚠ close_profile err: {e}')
         run.persist()
+    # Línea canónica de éxito/fallo para el orquestador (_run_batch10 la busca
+    # en el log del slot cuando TM_SITE=us — su verify interno es específico del
+    # flujo ES y marcaba FAIL pese a cuentas guardadas con status=success).
+    if run.success:
+        print(f'✅ US-SUCCESS {run.email}', flush=True)
+    else:
+        print(f'❌ US-FAIL {run.email} {str(run.error)[:80]}', flush=True)
     return run
 
 

@@ -273,11 +273,28 @@ def main():
             elapsed = int(time.time() - slot['started_at'])
             in_flight.remove(slot)
             log(f"  ◀ EXIT  fila {slot['row']} · {slot['email'][:30]} · rc={rc} · {elapsed}s")
-            # Verify por timestamp accounts.json — el script puede registrar un
-            # email distinto al --row pasado por bug del email pool claim.
-            # Se excluyen cuentas ya contadas por otros slots para evitar el
-            # falso FAIL cuando dos procesos terminan en el mismo ciclo.
-            real_em, ok = _account_created_in_window(slot['started_at'], completed_emails)
+            # 1) Marcador canónico del flujo US (TM_SITE=us): "✅ US-SUCCESS <email>".
+            #    El verify interno de abajo es específico del flujo ES; para US lo
+            #    primero es la línea que imprime register_account_us.
+            real_em, ok = None, False
+            try:
+                with open(slot['log_path'], encoding='utf-8', errors='ignore') as _lf:
+                    _tail_us = _lf.read()[-6000:]
+                if '✅ US-SUCCESS ' in _tail_us:
+                    import re as _re
+                    _m = _re.findall(r'US-SUCCESS (\S+@\S+)', _tail_us)
+                    if _m:
+                        real_em = _m[-1].strip()
+                        if real_em in completed_emails:
+                            real_em, ok = None, False   # ya contada por otro slot
+                        else:
+                            ok = True
+                            log(f"     (éxito US por marcador en log: {real_em})")
+            except Exception:
+                pass
+            # 2) Verify por timestamp accounts.json (flujo ES)
+            if not ok:
+                real_em, ok = _account_created_in_window(slot['started_at'], completed_emails)
             if ok:
                 pool_exhaust_consec = 0
                 last_success_ts = time.time()
