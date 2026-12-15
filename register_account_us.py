@@ -1191,9 +1191,11 @@ def save_account_us(user: ra.UserRow, phone_info: Optional[dict], run: ra.RunSta
 # hipótesis razonables (mismo identity stack, convención data-bdd). Cualquier
 # fallo deja diag en el log para fijar selectores reales. NUNCA se hacen compras
 # reales: solo añadir el método de pago. 3DS/banco → pending_3ds, no se resuelve.
-_PAYMENT_LINK_RE = r'payment options|my payment|payment methods|billing|my cards|wallet'
-_CARD_URLS = ('https://www.ticketmaster.com/member/payment_methods',
-              'https://www.ticketmaster.com/account/payment')
+_PAYMENT_LINK_RE = r'payment options|payment methods|my payments|billing|my cards|wallet'
+# /member/payment_methods NO existe en TM.com (404). Candidatas directas:
+_CARD_URLS = ('https://www.ticketmaster.com/myaccount/payment',
+              'https://www.ticketmaster.com/myaccount',
+              'https://account.ticketmaster.com')
 
 
 def _payment_screenshot(run: ra.RunState, page) -> Optional[str]:
@@ -1215,33 +1217,69 @@ def payment_setup_us(page: Page, user: ra.UserRow, run: ra.RunState) -> Optional
     None si no se pudo ni intentar. TODO(US-SELECTOR): form hipotético."""
     last4 = re.sub(r'\D', '', user.card_number or '')[-4:] or None
 
-    # 1) Localizar la gestión de métodos de pago
+    # 1) Localizar la gestión de métodos de pago.
+    # Estrategia (evidencia: /member/payment_methods NO existe en TM.com; la home
+    # de miembro enlaza "My Account" en el footer → página de cuenta → pagos):
+    #   1. click "My Account" del footer (href a /myaccount o account.ticketmaster.com)
+    #   2. en la página de cuenta, diag de links y click "Payment Options|…"
+    #   3. URLs directas candidatas como último recurso (404 → siguiente)
+    def _looks_like_payments(pg) -> bool:
+        try:
+            body = (pg.evaluate('()=>document.body.innerText') or '')[:1500].lower()
+            if 'could not be found' in body or 'page you requested' in body:
+                return False
+            if re.search(r'payment|billing|wallet|card', (pg.url or '').lower()):
+                return True
+            return pg.locator('input[name*="card" i], input#card-number, '
+                              'input[placeholder*="card" i], '
+                              'text=/add (a )?(card|payment)/i').first.is_visible(timeout=1200)
+        except Exception:
+            return False
+
     found = None
     try:
-        page.goto('https://www.ticketmaster.com/member',
-                  wait_until='domcontentloaded', timeout=20000)
-        page.wait_for_timeout(3000)
-        found = page.evaluate(rf"""() => {{
-          const els = Array.from(document.querySelectorAll('a, button, [role=link], [role=button]'))
+        if 'ticketmaster.com' not in (page.url or ''):
+            page.goto(HOME_URL, wait_until='domcontentloaded', timeout=20000)
+            page.wait_for_timeout(2500)
+        # (1) "My Account" del footer
+        myacct = page.evaluate(r"""() => {
+          const els = Array.from(document.querySelectorAll('footer a, a'))
+            .filter(e => e.offsetParent !== null);
+          const el = els.find(e => /^\s*my account\s*$/i.test((e.innerText || '').trim())
+                 || /\/myaccount|account\.ticketmaster\.com/i.test(e.getAttribute('href') || ''));
+          if (!el) return null;
+          el.click(); return (el.innerText || '').trim().slice(0, 40);
+        }""")
+        if myacct:
+            log(f'  ✓ footer "My Account" → "{myacct}"')
+            page.wait_for_timeout(3500)
+        # (2) link de pagos en la página de cuenta (con diag de links)
+        pay_link = page.evaluate(rf"""() => {{
+          const els = Array.from(document.querySelectorAll('a, button, [role=link], [role=button], [role=menuitem]'))
             .filter(e => e.offsetParent !== null && !e.disabled);
           const el = els.find(e => /{_PAYMENT_LINK_RE}/i.test(e.innerText || ''));
           if (!el) return null;
           el.click(); return (el.innerText || '').trim().slice(0, 50);
         }}""")
-        if found:
-            log(f'  ✓ link pagos en /member → "{found}"')
-            page.wait_for_timeout(2500)
+        if pay_link:
+            log(f'  ✓ link pagos en cuenta → "{pay_link}"')
+            page.wait_for_timeout(3000)
+            found = pay_link
+        else:
+            log('  · sin link de pagos visible en la página de cuenta — links: '
+                + str(page.evaluate(r"""() => Array.from(document.querySelectorAll('a'))
+                    .filter(e => e.offsetParent !== null)
+                    .map(e => (e.innerText || '').trim()).filter(t => t && t.length < 40)
+                    .slice(0, 20)""")))
     except Exception as e:
-        log(f'  ⚠ payment goto /member err: {str(e)[:80]}')
-    if not found:
+        log(f'  ⚠ payment locate err: {str(e)[:80]}')
+    # (3) URLs directas candidatas (la primera válida gana)
+    if not found or not _looks_like_payments(page):
         for url in _CARD_URLS:
             try:
                 page.goto(url, wait_until='domcontentloaded', timeout=15000)
                 page.wait_for_timeout(2500)
-                low = (page.url or '').lower()
-                if re.search(r'payment|card|billing|wallet', low) or \
-                        page.locator('input[name*="card" i], input#card-number, '
-                                     'input[placeholder*="card" i]').first.is_visible(timeout=1200):
+                if _looks_like_payments(page):
                     found = url
                     break
             except Exception:
@@ -1254,12 +1292,19 @@ def payment_setup_us(page: Page, user: ra.UserRow, run: ra.RunState) -> Optional
                                             'reason': 'payment_page_not_found'})
         return {'payment_added': False, 'card_last4': last4}
 
-    # Alta de tarjeta (si hace falta abrirla)
-    add = ra.js_click(page, r'add (a )?(card|payment method)|add new card|add payment',
+    # (4) Alta de tarjeta si no hay ninguna guardada. Los campos pueden vivir
+    # dentro de un IFRAME de pasarela: _find_input_us ya busca en TODOS los
+    # frames (incl. cross-origin, que playwright atraviesa con locator).
+    add = ra.js_click(page, r'add (a )?(card|payment method)|add new card|add payment|\+ add',
                       exact=False)
     if add and add != 'navigated':
         log(f'  ✓ click alta tarjeta → {add!r}')
-        page.wait_for_timeout(1500)
+        page.wait_for_timeout(2000)
+        try:   # la pasarela puede montar el iframe tarde
+            page.wait_for_selector('iframe', timeout=5000)
+            page.wait_for_timeout(1000)
+        except Exception:
+            pass
 
     # 2) Rellenar campos con tipeo humano verificado
     digits = re.sub(r'\D', '', user.card_number or '')
