@@ -1793,6 +1793,29 @@ def _phone_relentless_inner(page: Page, user: UserRow, phone_inp, run: RunState,
             clicked = js_click(page, r'a[ñn]ade n[uú]mero|a[ñn]ade tu n[uú]mero', blue_only=False, exact=False)
         sent_at = datetime.now(timezone.utc)
         log(f'  click "{clicked}" @ {sent_at.astimezone().strftime("%H:%M:%S")}')
+
+        # Sondeo de feedback de la UI de TM tras el envío (15-dic): captura
+        # mensajes visibles ("hemos enviado un código", errores de envío,
+        # "error al validar", banners Datadome) para saber si TM realmente
+        # despacha el SMS o lo rechaza/bloquea silenciosamente.
+        try:
+            page.wait_for_timeout(2500)
+            ui_state = page.evaluate(r"""() => {
+              const txt = (document.body.innerText || '').replace(/\s+/g, ' ').trim();
+              const grab = (re) => { const m = txt.match(re); return m ? m[0].slice(0, 160) : null; };
+              return {
+                len: txt.length,
+                enviado: grab(/hemos enviado[^\.\n]{0,120}/i) || grab(/c[oó]digo[^\.\n]{0,40}enviado[^\.\n]{0,80}/i),
+                errorVal: grab(/error al validar[^\.\n]{0,120}/i),
+                noEnvio: grab(/no (se )?pudo[^\.\n]{0,120}/i) || grab(/no hemos podido[^\.\n]{0,120}/i) || grab(/int[eé]ntalo[^\.\n]{0,100}/i),
+                herram: grab(/herramientas automatizadas[^\.\n]{0,120}/i),
+                snippets: txt.slice(0, 0) || null,
+              };
+            }""")
+            log(f'  📟 UI tras envío: {json.dumps(ui_state, ensure_ascii=False)}')
+        except Exception as e:
+            log(f'  ⚠ sondeo UI err (no fatal): {str(e)[:100]}')
+
         if not clicked:
             sms_receiver.cancel_order(order); blocked.add(phone); save_blocked_phones(blocked); continue
 
@@ -4218,6 +4241,13 @@ def register_one(row_idx: int, *, override_first: Optional[str] = None,
     return run
 
 def main():
+    # Ruta experimental ticketmaster.com (US). SOLO se activa con TM_SITE=us;
+    # por defecto el comportamiento (.es) es idéntico.
+    if os.environ.get('TM_SITE', '').strip().lower() == 'us':
+        import register_account_us
+        register_account_us.main()
+        return
+
     p = argparse.ArgumentParser()
     p.add_argument('--row', type=int, help='fila plantilla 1-based')
     p.add_argument('--rows', help='rango p.ej. 3-10')

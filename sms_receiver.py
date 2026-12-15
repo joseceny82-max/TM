@@ -324,10 +324,12 @@ SMSPOOL_BLOCKED_PREFIXES_ES = ("7",)
 
 
 def _buy_smspool_es_clean(product: str) -> Dict[str, Any]:
-    """Compra ES descartando prefijos bloqueados (cancel+reembolso y reintenta)."""
+    """Compra ES descartando prefijos bloqueados (cancel+reembolso y reintenta).
+    Honra SMSPOOL_POOL (env): pool explícito de smspool p.ej. '7' (Foxtrot,
+    100% éxito histórico) — sin él cae siempre en el pool por defecto Mike (55%)."""
     last = None
     for _ in range(4):
-        r = _buy_smspool_once("es", product)
+        r = _buy_smspool_once("es", product, pool=os.environ.get("SMSPOOL_POOL") or None)
         last = r
         if not r.get("ok"):
             return r
@@ -349,6 +351,11 @@ def _buy_smspool_es_clean(product: str) -> Dict[str, Any]:
 
 
 def _buy_smspool(country: str, product: str) -> Dict[str, Any]:
+    # Env override 15-dic: SMSPOOL_COUNTRY fuerza el país de compra (p.ej. 'pt',
+    # 'fr') para probar si TM entrega el SMS a números extranjeros.
+    forced = (os.environ.get("SMSPOOL_COUNTRY") or "").strip().lower()
+    if forced:
+        country = forced
     r = _buy_smspool_es_clean(product) if (country or "").lower() == "es" \
         else _buy_smspool_once(country, product)
     if r.get("ok"):
@@ -374,12 +381,14 @@ def _buy_smspool(country: str, product: str) -> Dict[str, Any]:
 SMSPOOL_COUNTRY_FALLBACK = ["fr", "pt"]
 
 
-def _buy_smspool_once(country: str, product: str) -> Dict[str, Any]:
+def _buy_smspool_once(country: str, product: str, pool: Optional[str] = None) -> Dict[str, Any]:
     # POST /purchase/sms — body: key, country, service [, pool, max_price]
     p_id = PRODUCT_MAP.get(product, {}).get("smspool", product)
     c_id = COUNTRY_MAP.get(country, {}).get("smspool", country)
-    r = _http("smspool", "POST", "/purchase/sms",
-              params={"country": c_id, "service": p_id})
+    params = {"country": c_id, "service": p_id}
+    if pool:
+        params["pool"] = pool
+    r = _http("smspool", "POST", "/purchase/sms", params=params)
     d = r.get("data", {})
     if r.get("ok") and isinstance(d, dict) and d.get("success") == 1:
         return {"ok": True, "provider": "smspool",
