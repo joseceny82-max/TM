@@ -711,6 +711,72 @@ def _human_type_verified(inp, text: str, label: str = '') -> bool:
     return False
 
 
+def _dump_ui_state(page: Page, label: str):
+    """Vuelca al log el estado UI actual (url, botones visibles con data-bdd/
+    data-testid/type/disabled, inputs visibles, primeros 500 chars del texto).
+    Es el diag que necesitamos para conocer selectores reales cuando un click
+    no matchea nada."""
+    try:
+        diag = page.evaluate(r"""() => ({
+          url: location.href.slice(0, 150),
+          buttons: Array.from(document.querySelectorAll('button, a, [role=button]'))
+            .filter(e => e.offsetParent !== null)
+            .map(e => ({t: (e.innerText || '').trim().slice(0, 60),
+                        bdd: e.getAttribute('data-bdd'),
+                        tid: e.getAttribute('data-testid'),
+                        type: e.getAttribute('type'),
+                        dis: !!e.disabled})).slice(0, 25),
+          inputs: Array.from(document.querySelectorAll('input'))
+            .filter(e => e.offsetParent !== null)
+            .map(e => ({type: e.type, ph: e.getAttribute('placeholder'),
+                        name: e.name, id: e.id})).slice(0, 20),
+          text: (document.body.innerText || '').slice(0, 500),
+        })""")
+        log(f'  · DIAG[{label}]: {json.dumps(diag, ensure_ascii=False)[:1500]}')
+    except Exception as e:
+        log(f'  ⚠ diag err: {str(e)[:80]}')
+
+
+def _send_code_us(page: Page, phone_inp) -> Optional[str]:
+    """Fallbacks de envío del código SMS cuando SEND_CODE_RE no matchea:
+    (a) click en botón visible (no disabled) cuyo texto contenga
+        send|code|text|continue|next|verify (excluyendo verify-my-email /
+        add-my-phone para no salir del formulario);
+    (b) foco en el input del teléfono + Enter;
+    (c) re-localizar el formulario y repetir (a).
+    Devuelve el texto del botón pulsado (o 'Enter'), None si todo falla."""
+    for round_ in ('a', 'c'):
+        if round_ == 'c':
+            phone_inp = _find_phone_input_us(page, timeout_ms=5000) or phone_inp
+            page.wait_for_timeout(800)
+        hit = page.evaluate(r"""() => {
+          const els = Array.from(document.querySelectorAll('button, a, [role=button]'))
+            .filter(e => e.offsetParent !== null && !e.disabled);
+          const el = els.find(e => {
+            const t = (e.innerText || '').trim();
+            return t.length > 0 && t.length < 60
+                && /send|code|text|continue|next|verify/i.test(t)
+                && !/verify my email|add my phone/i.test(t);
+          });
+          if (!el) return null;
+          el.scrollIntoView({block: 'center'}); el.click();
+          return (el.innerText || '').trim().slice(0, 60);
+        }""")
+        if hit:
+            log(f'  ✓ send-code fallback ({round_}) → botón "{hit}"')
+            return hit
+        if round_ == 'a':
+            try:
+                if phone_inp:
+                    phone_inp.click()
+                    phone_inp.press('Enter')
+                    log('  ✓ send-code fallback (b): Enter en input teléfono')
+                    return 'Enter'
+            except Exception as e:
+                log(f'  ⚠ fallback Enter err: {str(e)[:60]}')
+    return None
+
+
 def phone_us(page: Page, user: ra.UserRow, run: ra.RunState) -> Optional[dict]:
     """PASO sobre la pantalla 'ALMOST THERE / VERIFY YOUR ACCOUNT' (recibe el page
     en el momento del click "Add My Phone" y opera sobre lo que venga después):
@@ -769,7 +835,16 @@ def phone_us(page: Page, user: ra.UserRow, run: ra.RunState) -> Optional[dict]:
 
         page.wait_for_timeout(random.randint(400, 800))
         sent = ra.js_click(page, SEND_CODE_RE, exact=False)
-        log(f'  send code → {sent!r}')
+        if sent and sent != 'navigated':
+            log(f'  ✓ send code → {sent!r}')
+        else:
+            # Click de envío sin match: DIAG del estado + fallbacks (a/b/c)
+            log('  ⚠ click Send Code → None — volcando DIAG y aplicando fallbacks')
+            _dump_ui_state(page, 'send_code_none')
+            sent = _send_code_us(page, phone_inp)
+            if not sent:
+                log('  ❌ send code falló tras fallbacks — se sigue esperando el SMS '
+                    'por si el envío ocurrió de todas formas (diag ya volcado)')
 
         # Espera del SMS: polling ~2s, 1 reenvío a los 240s, timeout 480s
         deadline = time.time() + SMS_WAIT_TIMEOUT_S
@@ -815,8 +890,9 @@ def phone_us(page: Page, user: ra.UserRow, run: ra.RunState) -> Optional[dict]:
         ]
         code_inp = _find_input_us(page, code_sels, timeout_ms=6000)
         if not code_inp:
-            # R5: el input puede renderizarse tarde — esperar 10s y re-localizar 1 vez
-            log('  ⚠ input código no visible aún — esperando 10s y re-localizando…')
+            log('  ⚠ input código no visible aún — volcando DIAG, esperando 10s y '
+                're-localizando…')
+            _dump_ui_state(page, 'sms_code_input_missing')
             page.wait_for_timeout(10000)
             code_inp = _find_input_us(page, code_sels, timeout_ms=6000)
         ok_code = False
@@ -1040,7 +1116,7 @@ def self_test() -> dict:
     out = {'ok': True, 'checks': {}, 'errors': []}
     for fn in ('open_profile_us', 'goto_signup_us', 'fill_signup_form_us',
                'email_otp_us', 'phone_us', 'save_account_us', 'register_one_us',
-               '_verify_email_after_phone'):
+               '_verify_email_after_phone', '_send_code_us', '_dump_ui_state'):
         present = fn in globals() and callable(globals()[fn])
         out['checks'][f'fn:{fn}'] = present
         if not present:
