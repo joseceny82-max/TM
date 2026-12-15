@@ -1500,6 +1500,51 @@ def email_otp(page: Page, user: UserRow, run: RunState) -> bool:
     run.stage_done('email_otp', {'otp': otp, 'sent_at': sent_at.isoformat()})
     return True
 
+def _phone_first_es_attempt(page: Page, user: UserRow, run: RunState) -> Optional[dict]:
+    """VARIANTE EXPERIMENTAL (TM_ES_PHONE_FIRST=1): sondea si TM.es permite añadir
+    el teléfono ANTES de verificar el email, y si hay vía ejecuta el ciclo de
+    teléfono completo. Hipótesis del usuario: el orden puede influir en que el
+    SMS llegue (0/10 en la ruta normal). Devuelve phone_info o None."""
+    # 1) ¿botón "Añadir mi teléfono" directamente visible en esta pantalla?
+    try:
+        direct = page.locator('text=/a[ñn]adir mi tel[eé]fono/i').first.is_visible(timeout=800)
+    except Exception:
+        direct = False
+    # 2) ¿opción de posponer el email (skip/cerrar/cancelar/después)?
+    if not direct:
+        skipped = js_click(page, r'skip|cerrar|cancelar|despu[eé]s|m[aá]s tarde|later|'
+                                 r'ahora no|no, gracias|omitir', exact=False)
+        if skipped and skipped != 'navigated':
+            log(f'  ES-PHONE-FIRST: pospone email vía "{skipped}" — re-sondeando teléfono')
+            page.wait_for_timeout(2000)
+            try:
+                direct = page.locator('text=/a[ñn]adir mi tel[eé]fono/i').first.is_visible(timeout=1500)
+            except Exception:
+                direct = False
+    if not direct:
+        log('ES: no hay vía para teléfono antes del email — orden actual')
+        try:
+            btns = page.evaluate(r"""() => Array.from(document.querySelectorAll('button, a, [role=button]'))
+                .filter(e => e.offsetParent !== null && !e.disabled)
+                .map(e => (e.innerText || '').trim()).filter(t => t && t.length < 50).slice(0, 20)""")
+            log(f'  · botones visibles pre-email: {btns}')
+        except Exception:
+            pass
+        run.stage_done('es_phone_first', {'viable': False})
+        return None
+
+    log('ES-PHONE-FIRST: vía de teléfono detectada ANTES del email — ciclo teléfono primero')
+    phone_inp = open_phone_modal(page)
+    if not phone_inp:
+        log('  ⚠ ES-PHONE-FIRST: no abrió form teléfono — se vuelve al orden actual (email primero)')
+        run.stage_done('es_phone_first', {'viable': True, 'opened': False})
+        return None
+    phone_info = phone_relentless(page, user, phone_inp, run)
+    run.stage_done('es_phone_first', {'viable': True, 'opened': True,
+                                      'phone': (phone_info or {}).get('phone')})
+    return phone_info
+
+
 def open_phone_modal(page: Page) -> Optional[object]:
     # Esperar a que el botón "Añadir mi teléfono" esté ENABLED (post-email-OTP).
     # Poll ligero cada 300ms hasta 6s — responde en ms si el elemento ya está listo.
@@ -3993,6 +4038,17 @@ def _attempt_browser_flow(user: UserRow, run: RunState, burned_acc: set) -> dict
             screenshot_on_error(page, run, 'unknown_mode')
             raise RuntimeError(f'modo desconocido: {page.title()}')
 
+        # VARIANTE EXPERIMENTAL (env TM_ES_PHONE_FIRST=1, por defecto INACTIVA):
+        # intentar añadir el teléfono ANTES de la verificación del email. Si no
+        # hay vía, log y flujo actual intacto.
+        phone_info = None
+        if os.environ.get('TM_ES_PHONE_FIRST', '0').strip() in ('1', 'true', 'yes'):
+            try:
+                phone_info = _phone_first_es_attempt(page, user, run)
+            except Exception as _pf:
+                log(f'  ⚠ ES-PHONE-FIRST err (no fatal, orden actual): {str(_pf)[:100]}')
+                phone_info = None
+
         if not email_otp(page, user, run):
             raise RuntimeError('email OTP timeout')
 
@@ -4001,24 +4057,27 @@ def _attempt_browser_flow(user: UserRow, run: RunState, burned_acc: set) -> dict
         try: click_global_identity_consent(page)
         except Exception: pass
 
-        log('click "Añadir mi teléfono"')
-        phone_inp = open_phone_modal(page)
-        if not phone_inp:
-            # Si el modal no apareció, quizás está oculto detrás del panel global.
-            # Reintenta tras consent.
-            try:
-                if click_global_identity_consent(page):
-                    page.wait_for_timeout(1500)
-                    phone_inp = open_phone_modal(page)
-            except Exception: pass
-        if not phone_inp:
-            blk = detect_bot_block(page)
-            if blk:
-                screenshot_on_error(page, run, 'bot_blocked_pre_phone')
-                raise RuntimeError(f'bot_block_detected: "{blk}" (sin form teléfono)')
-            raise RuntimeError('no abrió form teléfono')
+        if not phone_info:
+            log('click "Añadir mi teléfono"')
+            phone_inp = open_phone_modal(page)
+            if not phone_inp:
+                # Si el modal no apareció, quizás está oculto detrás del panel global.
+                # Reintenta tras consent.
+                try:
+                    if click_global_identity_consent(page):
+                        page.wait_for_timeout(1500)
+                        phone_inp = open_phone_modal(page)
+                except Exception: pass
+            if not phone_inp:
+                blk = detect_bot_block(page)
+                if blk:
+                    screenshot_on_error(page, run, 'bot_blocked_pre_phone')
+                    raise RuntimeError(f'bot_block_detected: "{blk}" (sin form teléfono)')
+                raise RuntimeError('no abrió form teléfono')
 
-        phone_info = phone_relentless(page, user, phone_inp, run)
+            phone_info = phone_relentless(page, user, phone_inp, run)
+        else:
+            log('  · teléfono ya verificado en ES-PHONE-FIRST — se omite el ciclo posterior')
         if not phone_info:
             log(f'  ❌ {MAX_PHONE_CYCLES} SMS sin llegar — cerrando navegador y blacklist perfil', level='ERROR')
             raise RuntimeError(f'phone failed tras {MAX_PHONE_CYCLES} ciclos sin SMS')
