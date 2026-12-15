@@ -3217,6 +3217,82 @@ def _silent_set_spain_locale(se, env_id: str) -> None:
     r.raise_for_status()
 
 
+# Parche anti-detección para motores Chromium de Silent (15-dic). El Chromium
+# que lanza Silent lleva flags de Playwright y huecos de huella que Datadome
+# explota en sendSmsOtp (error "herramientas automatizadas"): falta
+# navigator.userAgentData, chrome.runtime, Notification.permission='denied' y
+# deviceMemory=null. Este init script restaura esas APIs vía
+# Page.addScriptToEvaluateOnNewDocument antes de cualquier navegación.
+STEALTH_INIT_JS = r"""
+(() => {
+  try {
+    const m = (navigator.userAgent.match(/Chrome\/(\d+)/) || []);
+    const v = m[1] || '145';
+    // 1) chrome.runtime / app / csi / loadTimes (Chrome real siempre los expone)
+    try {
+      if (!window.chrome) window.chrome = {};
+      const rt = { id: undefined, OnInstalledReason:{INSTALL:'install'},
+        OnRestartRequiredReason:{APP_UPDATE:'app_update'},
+        PlatformArch:{X86_32:'x86-32',X86_64:'x86-64',ARM:'arm'},
+        PlatformNaclArch:{}, PlatformOs:{WIN:'win',MAC:'mac',LINUX:'linux',CROS:'cros'},
+        RequestUpdateCheckStatus:{}, connect(){}, sendMessage(){},
+        onMessage:{addListener(){}, removeListener(){}, hasListeners(){return false}} };
+      Object.defineProperty(window.chrome, 'runtime', {get: () => rt, configurable: true});
+      Object.defineProperty(window.chrome, 'app', {get: () => ({isInstalled:false, InstallState:{}, RunningState:{}}), configurable: true});
+      Object.defineProperty(window.chrome, 'csi', {get: () => () => ({}), configurable: true});
+      Object.defineProperty(window.chrome, 'loadTimes', {get: () => () => ({}), configurable: true});
+    } catch (e) {}
+    // 2) navigator.userAgentData coherente con el UA (brands de Chrome real)
+    if (!navigator.userAgentData) {
+      const brands = [{brand:'Not/A)Brand',version:'99'},
+                      {brand:'Google Chrome',version:v},
+                      {brand:'Chromium',version:v}];
+      const uaData = { brands, mobile: false, platform: 'Windows',
+        getHighEntropyValues: (hints) => Promise.resolve({
+          architecture:'x86', bitness:'64', model:'', platformVersion:'15.0.0',
+          uaFullVersion: v + '.0.0.0', fullVersionList: brands.map(b => ({brand:b.brand, version:v+'.0.0.0'})),
+          wow64:false, formFactor:'Desktop' }) };
+      try { Object.defineProperty(Navigator.prototype, 'userAgentData', {get: () => uaData, configurable: true}); } catch (e) {}
+    }
+    // 3) Notification.permission='default' y permissions.query -> 'prompt'
+    try { Object.defineProperty(Notification, 'permission', {get: () => 'default', configurable: true}); } catch (e) {}
+    try {
+      const origQuery = navigator.permissions.query.bind(navigator.permissions);
+      navigator.permissions.query = (p) => {
+        if (p && p.name && ['notifications','midi','accelerometer','gyroscope','magnetometer','ambient-light-sensor','clipboard-read','clipboard-write'].includes(p.name)) {
+          return Promise.resolve({name:p.name, state:'prompt', onchange:null,
+            addEventListener(){}, removeEventListener(){}, dispatchEvent(){return false}});
+        }
+        return origQuery(p);
+      };
+    } catch (e) {}
+    // 4) deviceMemory coherente con desktop
+    try { if (navigator.deviceMemory == null) Object.defineProperty(Navigator.prototype, 'deviceMemory', {get: () => 8, configurable: true}); } catch (e) {}
+  } catch (e) {}
+})();
+"""
+
+
+def _inject_cdp_stealth(browser) -> None:
+    """Inyecta STEALTH_INIT_JS en todos los contextos/páginas CDP ya abiertas.
+    Best-effort: nunca debe romper la conexión."""
+    try:
+        for ctx in browser.contexts:
+            try:
+                ctx.add_init_script(STEALTH_INIT_JS)
+            except Exception:
+                pass
+            for page in list(ctx.pages):
+                try:
+                    s = ctx.new_cdp_session(page)
+                    s.send('Page.enable')
+                    s.send('Page.addScriptToEvaluateOnNewDocument', {'source': STEALTH_INIT_JS})
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
 def _pw_connect(pw, handle):
     """Conecta Playwright al navegador del perfil Silent según el tipo de handle
     que devolvió silent_engine._start_profile:
@@ -3226,7 +3302,9 @@ def _pw_connect(pw, handle):
                 (Silent 1.63 rechaza clientes 1.58 con HTTP 428)."""
     if isinstance(handle, int):
         v = requests.get(f'http://127.0.0.1:{handle}/json/version', timeout=8).json()
-        return pw.chromium.connect_over_cdp(v['webSocketDebuggerUrl'])
+        b = pw.chromium.connect_over_cdp(v['webSocketDebuggerUrl'])
+        _inject_cdp_stealth(b)
+        return b
     return pw.firefox.connect(handle)
 
 
