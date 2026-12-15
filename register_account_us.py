@@ -628,11 +628,9 @@ def email_otp_us(page: Page, user: ra.UserRow, run: ra.RunState) -> bool:
                     if otp_inp2:
                         ok = ra.paste_otp_robust(page, otp_inp2, otp, label='email-OTP')
                 page.wait_for_timeout(500)
-                # R6: confirmación estricta + fallback Enter
-                clicked = ra.js_click(page,
-                                      r'verify code|verify my email|verify|confirm',
-                                      exact=True)
-                log(f'  click confirmar email-OTP → {clicked!r}')
+                # Confirm DENTRO del modal (bug u16: no clickear el botón de la
+                # sección de fondo) + verificación de cierre del modal; fallback Enter.
+                clicked = _click_dialog_confirm(page, 'email-OTP')
                 if not clicked:
                     try:
                         (otp_inp2 or otp_inp).press('Enter')
@@ -653,8 +651,7 @@ def email_otp_us(page: Page, user: ra.UserRow, run: ra.RunState) -> bool:
                 inp_r = _find_input_us(page, otp_sels, timeout_ms=6000)
                 if inp_r and ra.paste_otp_robust(page, inp_r, otp, label='email-OTP(retry)'):
                     page.wait_for_timeout(500)
-                    ra.js_click(page, r'verify code|verify my email|verify|confirm',
-                                exact=True)
+                    _click_dialog_confirm(page, 'email-OTP(retry)')
                     verified = _verify_factor_primary(page, run, 'email')
                 else:
                     log('  ⚠ input OTP email no disponible para el reintento')
@@ -729,6 +726,46 @@ SMS_POLL_INTERVAL_S = 2      # polling SMS (réplica flujo ES ~2s)
 SMS_WAIT_TIMEOUT_S = 480     # timeout total de espera del SMS (~orden smspool 1200s)
 SMS_RESEND_AT_S = 240        # tras 4 min sin SMS, 1 reenvío permitido si hay enlace
 MAX_PHONE_NUMBERS = 2        # tras 2 números sin SMS: phone_verified=False y cerrar
+
+
+def _click_dialog_confirm(page: Page, label: str = 'confirm') -> Optional[str]:
+    """Click en el botón Confirm/Verify DENTRO del diálogo/modal visible.
+    Bug real 15-dic (run_u16): el flujo clickeó 'Verify My Email' de la sección
+    en vez del 'Confirm Code' del modal abierto, que quedó sin pulsar. Aquí el
+    scope es SIEMPRE el dialog visible ([role=dialog]/modal), nunca la página
+    de fondo. Tras el click, verifica que el modal se CERRÓ (5s); si sigue
+    abierto, re-localiza el botón y re-clickea (máx 3 intentos en total)."""
+    for attempt in range(1, 4):
+        clicked = page.evaluate(r"""() => {
+          const dlg = Array.from(document.querySelectorAll('[role="dialog"], [class*=modal], [class*=Modal]'))
+            .find(e => e.offsetParent !== null && (e.offsetWidth > 50));
+          const scope = dlg || document;
+          const els = Array.from(scope.querySelectorAll('button, [role="button"]'))
+            .filter(e => e.offsetParent !== null && !e.disabled);
+          const re = /^(confirm code|verify code|confirm|verify)$/i;
+          const el = els.find(e => re.test((e.innerText || '').trim()))
+                  || els.find(e => /confirm code|verify code/i.test(e.innerText || ''));
+          if (!el) return null;
+          el.scrollIntoView({block: 'center'}); el.click();
+          return (el.innerText || '').trim().slice(0, 40);
+        }""")
+        if clicked:
+            log(f'  ✓ [{label}] click dentro del dialog → "{clicked}" (intento {attempt})')
+            page.wait_for_timeout(5000)
+            closed = page.evaluate(r"""() => {
+              const dlg = Array.from(document.querySelectorAll('[role="dialog"], [class*=modal], [class*=Modal]'))
+                .find(e => e.offsetParent !== null && (e.offsetWidth > 50));
+              return !dlg;
+            }""")
+            if closed:
+                log(f'  ✓ [{label}] modal cerrado')
+                return clicked
+            log(f'  ⚠ [{label}] modal sigue abierto tras el click — re-localizando botón…')
+        else:
+            log(f'  ⚠ [{label}] sin botón confirm en el dialog (intento {attempt})')
+            page.wait_for_timeout(1500)
+    log(f'  ❌ [{label}] el modal no se cerró tras 3 intentos')
+    return None
 
 
 def _human_type_verified(inp, text: str, label: str = '') -> bool:
@@ -1035,13 +1072,9 @@ def phone_us(page: Page, user: ra.UserRow, run: ra.RunState) -> Optional[dict]:
                 if code_inp2:
                     ok_code = _human_type_verified(code_inp2, code, 'SMS-OTP')
             page.wait_for_timeout(random.randint(400, 700))
-            # R6: confirmación estricta (no re-disparar "Send code") + fallback Enter.
-            # "Confirm Code" es el texto REAL del botón (diag vivo).
-            clicked = ra.js_click(page,
-                                  r'confirm code|verify code|confirm|verify|'
-                                  r'verificar c[oó]digo|confirmar c[oó]digo|confirmar',
-                                  exact=True)
-            log(f'  click confirmar SMS → {clicked!r}')
+            # Confirm DENTRO del modal ("Confirm Code") + verificación de cierre;
+            # fallback Enter. (Bug u16: nunca clickear botones de la sección de fondo.)
+            clicked = _click_dialog_confirm(page, 'SMS-OTP')
             if not clicked:
                 try:
                     (code_inp2 or code_inp).press('Enter')
@@ -1056,8 +1089,7 @@ def phone_us(page: Page, user: ra.UserRow, run: ra.RunState) -> Optional[dict]:
                 inp_r = _find_input_us(page, code_sels, timeout_ms=6000)
                 if inp_r and _human_type_verified(inp_r, code, 'SMS-OTP (retry)'):
                     page.wait_for_timeout(500)
-                    ra.js_click(page, r'confirm code|verify code|confirm|verify',
-                                exact=True)
+                    _click_dialog_confirm(page, 'SMS-OTP(retry)')
                     verified = _verify_factor_primary(page, run, 'phone')
                 else:
                     log('  ⚠ input código no disponible para el reintento')
@@ -1316,7 +1348,7 @@ def self_test() -> dict:
                'email_otp_us', 'phone_us', 'save_account_us', 'register_one_us',
                '_verify_email_after_phone', '_send_code_us', '_dump_ui_state',
                '_reload_factor_verified', '_verify_factor_primary',
-               '_continue_after_verified', '_mini_diag'):
+               '_continue_after_verified', '_click_dialog_confirm', '_mini_diag'):
         present = fn in globals() and callable(globals()[fn])
         out['checks'][f'fn:{fn}'] = present
         if not present:
