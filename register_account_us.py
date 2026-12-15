@@ -466,26 +466,63 @@ def _verify_email_after_phone(page: Page, user: ra.UserRow, run: ra.RunState) ->
     return False
 
 
-_CONTINUE_FINAL_RE = r'continue|done|finish|start shopping|continue to my account'
+_PASSKEY_DISMISS_RE = r'not right now|maybe later|no thanks|skip|not now'
+_DONE_FINAL_RE = r'^done$|done|confirm my account|finish'
 
 
-def _continue_after_verified(page: Page, run: ra.RunState) -> Optional[str]:
-    """PASO FINAL del interstitial: cuando ambos factores están verificados (o
-    tras el último factor verificado), TM muestra un botón de continuación
-    ('Continue|Done|Finish|Start Shopping|Continue to My Account'). Clickarlo y
-    esperar hasta 15s la redirección fuera de auth.ticketmaster.com."""
-    clicked = ra.js_click(page, _CONTINUE_FINAL_RE, exact=False)
-    if not clicked or clicked == 'navigated':
-        return None
-    log(f'  ✓ click final "{clicked}" — esperando redirect fuera de auth…')
-    deadline = time.time() + 15
-    while time.time() < deadline:
-        if 'auth.ticketmaster.com' not in (page.url or ''):
+def _finish_registration_us(page: Page, run: ra.RunState) -> bool:
+    """CIERRE REAL del registro TM.com — orden confirmado por el usuario:
+    PRIMERO 'Not Right Now' (pantalla ADD A PASSKEY), DESPUÉS 'Done' (CONFIRM
+    YOUR ACCOUNT). Sin esos dos pasos el oauth no completa y la URL se queda en
+    auth… (run u32). Bucle hasta 4 rondas: (a) passkey skip, (b) done/confirm,
+    (c) 5s y evaluar. Éxito = URL en https://www.ticketmaster.com (sin auth/identity)."""
+    completed = False
+    for ronda in range(1, 5):
+        # a. passkey skip SIEMPRE primero
+        try:
+            clicked = page.evaluate(rf"""() => {{
+              const els = Array.from(document.querySelectorAll('button, a, [role=button], [role=link]'))
+                .filter(e => e.offsetParent !== null && !e.disabled);
+              const el = els.find(e => /{_PASSKEY_DISMISS_RE}/i.test((e.innerText || '').trim())
+                     && (e.innerText || '').trim().length < 40);
+              if (!el) return null;
+              el.scrollIntoView({{block: 'center'}}); el.click();
+              return (el.innerText || '').trim().slice(0, 40);
+            }}""")
+        except Exception:
+            clicked = None
+        if clicked:
+            log(f'  ✓ [cierre ronda {ronda}] passkey dismiss → "{clicked}"')
+            page.wait_for_timeout(1500)
+        # b. Done / Confirm my account / Finish
+        try:
+            clicked2 = page.evaluate(rf"""() => {{
+              const els = Array.from(document.querySelectorAll('button, a, [role=button], [role=link]'))
+                .filter(e => e.offsetParent !== null && !e.disabled);
+              const el = els.find(e => /{_DONE_FINAL_RE}/i.test((e.innerText || '').trim())
+                     && (e.innerText || '').trim().length < 40);
+              if (!el) return null;
+              el.scrollIntoView({{block: 'center'}}); el.click();
+              return (el.innerText || '').trim().slice(0, 40);
+            }}""")
+        except Exception:
+            clicked2 = None
+        if clicked2:
+            log(f'  ✓ [cierre ronda {ronda}] done/confirm → "{clicked2}"')
+            page.wait_for_timeout(1500)
+        # c. esperar y evaluar la URL
+        page.wait_for_timeout(5000)
+        u = page.url or ''
+        if u.startswith('https://www.ticketmaster.com') \
+                and 'auth.' not in u and 'identity.' not in u:
+            completed = True
             break
-        page.wait_for_timeout(500)
-    log(f'  · url tras Continue: {page.url}')
-    run.stage_done('continue_final', {'clicked': clicked, 'url': page.url})
-    return clicked
+    if completed:
+        log(f'✓ registro completado — url final: {page.url}')
+    else:
+        log(f'⚠ cierre incompleto — url: {page.url}')
+    run.stage_done('finish_registration_us', {'completed': completed, 'url': page.url})
+    return completed
 
 
 # ─────────────────── email OTP ───────────────────
@@ -1186,41 +1223,6 @@ def save_account_us(user: ra.UserRow, phone_info: Optional[dict], run: ra.RunSta
     return acc
 
 
-def _dismiss_passkey_us(page: Page, run: ra.RunState) -> None:
-    """Tras Continue/Done y la navegación a /member, TM puede mostrar
-    'ADD A PASSKEY' con botón 'Not Right Now' — hay que pulsarlo para completar
-    el redirect a www.ticketmaster.com. Hasta 2 rondas (puede haber segundo
-    modal). Defensivo: si no aparece el botón, log y seguir."""
-    for attempt in (1, 2):
-        try:
-            clicked = page.evaluate(r"""() => {
-              const els = Array.from(document.querySelectorAll('button, a, [role=button], [role=link]'))
-                .filter(e => e.offsetParent !== null && !e.disabled);
-              const el = els.find(e => /not right now|maybe later|no thanks/i.test(e.innerText || '')
-                     || /^\s*(skip|not now)\s*$/i.test(e.innerText || ''));
-              if (!el) return null;
-              el.scrollIntoView({block: 'center'}); el.click();
-              return (el.innerText || '').trim().slice(0, 40);
-            }""")
-        except Exception as e:
-            log(f'  ⚠ passkey dismiss err (no fatal): {str(e)[:60]}')
-            return
-        if not clicked:
-            if attempt == 1:
-                log('  · sin botón "Not Right Now"/skip — se sigue (defensivo)')
-            return
-        log(f'  ✓ passkey dismiss → "{clicked}" (ronda {attempt})')
-        deadline = time.time() + 10
-        while time.time() < deadline:
-            u = page.url or ''
-            if u.startswith('https://www.ticketmaster.com') \
-                    and 'auth.' not in u and 'identity.' not in u:
-                break
-            page.wait_for_timeout(500)
-        log(f'  · url tras dismiss: {page.url}')
-        page.wait_for_timeout(1500)
-
-
 # ─────────────────── método de pago (cuenta operativa para comprar) ───────────────────
 # TODO(US-SELECTOR): la estructura de /member de TM.com y del form de tarjeta son
 # hipótesis razonables (mismo identity stack, convención data-bdd). Cualquier
@@ -1507,13 +1509,12 @@ def register_one_us(row_idx: int, *, override_first=None, override_last=None,
             except Exception as e:
                 log(f'  ⚠ update final err: {e}')
 
-        # 4b) Botón Continue/Done/Finish del interstitial (finaliza la cuenta).
-        _continue_after_verified(page, run)
+        # 4b) CIERRE REAL del registro: PRIMERO "Not Right Now" (ADD A PASSKEY),
+        #     DESPUÉS "Done" (CONFIRM YOUR ACCOUNT). Sin estos dos pasos el oauth
+        #     no completa (run u32). Éxito = URL en www.ticketmaster.com.
+        registration_completed = _finish_registration_us(page, run)
 
-        # 5) FINAL INCONDICIONAL: navegar siempre a /member (el estado real de la
-        #    sesión puede reflejarse solo fuera del interstitial), leer si hay
-        #    sesión iniciada, screenshot DONE de ESE estado y persistir
-        #    'member_accessible'.
+        # 5) Navegación a /member como confirmación extra (después del cierre).
         member_accessible = False
         try:
             page.goto('https://www.ticketmaster.com/member',
@@ -1536,13 +1537,6 @@ def register_one_us(row_idx: int, *, override_first=None, override_last=None,
         except Exception as e:
             log(f'  ⚠ member state read err (no fatal): {str(e)[:60]}')
 
-        # 5b) PASSKEY: "ADD A PASSKEY" → "Not Right Now" para completar el redirect
-        #    a www.ticketmaster.com. Screenshot DONE va DESPUÉS (estado real final).
-        try:
-            _dismiss_passkey_us(page, run)
-        except Exception as e:
-            log(f'  ⚠ dismiss passkey err (no fatal): {str(e)[:60]}')
-
         # 6) MÉTODO DE PAGO: DESHABILITADO por orden expresa del usuario
         #    ("no quiero guardar tarjeta", 15-dic). La tarjeta se introduce en
         #    el checkout de cada compra. La función payment_setup_us se conserva
@@ -1550,7 +1544,8 @@ def register_one_us(row_idx: int, *, override_first=None, override_last=None,
         payment_res = None
         if acc:
             try:
-                patch = {'member_accessible': member_accessible}
+                patch = {'member_accessible': member_accessible,
+                         'registration_completed': bool(registration_completed)}
                 if payment_res:
                     pa = payment_res.get('payment_added')
                     if pa is True:
@@ -1576,6 +1571,7 @@ def register_one_us(row_idx: int, *, override_first=None, override_last=None,
         log(f'🏁 CUENTA COMPLETA phone={(phone_info or {}).get("phone")} '
             f'email_verified={email_verified} phone_verified={bool(phone_info)} '
             f'member_accessible={member_accessible} '
+            f'registration_completed={registration_completed} '
             f'payment_added={(payment_res or {}).get("payment_added")} usable={usable}')
         page.wait_for_timeout(8000)
 
@@ -1632,8 +1628,7 @@ def self_test() -> dict:
                'email_otp_us', 'phone_us', 'save_account_us', 'register_one_us',
                'payment_setup_us', '_verify_email_after_phone', '_send_code_us',
                '_dump_ui_state', '_reload_factor_verified', '_verify_factor_primary',
-               '_continue_after_verified', '_click_dialog_confirm',
-               '_dismiss_passkey_us', '_mini_diag'):
+               '_finish_registration_us', '_click_dialog_confirm', '_mini_diag'):
         present = fn in globals() and callable(globals()[fn])
         out['checks'][f'fn:{fn}'] = present
         if not present:
