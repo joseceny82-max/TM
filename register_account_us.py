@@ -258,51 +258,215 @@ def fill_signup_form_us(page: Page, user: ra.UserRow, run: ra.RunState):
     page.wait_for_timeout(random.randint(300, 700))
 
     # Posible confirmación de password / nombre+apellidos / código postal — best effort
-    for sels in (
-        ['input[data-bdd="confirm-password-field"]', 'input#confirm-password-input',
-         'input[name="confirmPassword"]', 'input[aria-label*="confirm" i]'],
-        ['input#first-name-input', 'input[data-bdd="first-name-field"]',
-         'input[name="firstName"]', 'input[aria-label*="first name" i]'],
-        ['input#last-name-input', 'input[data-bdd="last-name-field"]',
-         'input[name="lastName"]', 'input[aria-label*="last name" i]'],
-        ['input#zip-input', 'input[data-bdd="zip-code-field"]',
-         'input[name="zipCode"]', 'input[aria-label*="zip" i]'],
+    # (VERIFICADO en captura real 15-dic: el form SIGN UP tiene First Name,
+    # Last Name, Country of Residence (dropdown) y Zip/Postal Code)
+    for sels, val in (
+        (['input[data-bdd="confirm-password-field"]', 'input#confirm-password-input',
+          'input[name="confirmPassword"]', 'input[aria-label*="confirm" i]'], user.password),
+        (['input#first-name-input', 'input[data-bdd="first-name-field"]',
+          'input[name="firstName"]', 'input[aria-label*="first name" i]',
+          'input[placeholder*="first name" i]'], user.first),
+        (['input#last-name-input', 'input[data-bdd="last-name-field"]',
+          'input[name="lastName"]', 'input[aria-label*="last name" i]',
+          'input[placeholder*="last name" i]'], user.last),
+        (['input#zip-input', 'input[data-bdd="zip-code-field"]',
+          'input[name="zipCode"]', 'input[aria-label*="zip" i]',
+          'input[placeholder*="zip" i]'], user.postal),
     ):
         inp = _find_input_us(page, sels, timeout_ms=2500)
         if inp:
-            val = user.password if 'confirm' in ' '.join(sels).lower() \
-                else user.first if 'first' in ' '.join(sels).lower() \
-                else user.last if 'last' in ' '.join(sels).lower() \
-                else user.postal
             ra.human_type(inp, val)
             page.wait_for_timeout(random.randint(250, 500))
 
+    # ── Checkbox términos (VERIFICADO: botón "Next" queda disabled hasta marcarlo) ──
+    _acknowledge_terms_us(page)
+    page.wait_for_timeout(random.randint(300, 600))
+
+    # ── Submit: botón "Next" (VERIFICADO) además de create-account ──
     submitted = None
-    for sel in ['button[data-bdd="create-account-button"]',
-                'button[data-bdd="sign-up-button"]',
-                'button[data-bdd="create-button"]']:
-        try:
-            btn = page.locator(sel).first
-            if btn.is_visible(timeout=600):
-                btn.click(timeout=5000); submitted = sel; break
-        except Exception: pass
+    try:
+        btn = page.get_by_role('button', name=re.compile(r'^next$', re.I)).first
+        if btn.is_visible(timeout=1200):
+            if not btn.is_enabled():
+                log('  ⚠ botón Next aún disabled tras marcar checkbox — esperando 5s…')
+                try: btn.wait_for(state='enabled', timeout=5000)
+                except Exception: pass
+                if not btn.is_enabled():
+                    log('  ❌ Next sigue disabled — se intenta click igualmente (re-reporte)')
+            btn.click(timeout=5000); submitted = 'Next'
+    except Exception as e:
+        log(f'  ⚠ click Next err: {str(e)[:80]}')
     if not submitted:
-        for regex in [r'create (an )?account', r'sign up', r'^create$']:
+        for sel in ['button[data-bdd="create-account-button"]',
+                    'button[data-bdd="sign-up-button"]',
+                    'button[data-bdd="create-button"]']:
+            try:
+                btn = page.locator(sel).first
+                if btn.is_visible(timeout=600):
+                    btn.click(timeout=5000); submitted = sel; break
+            except Exception: pass
+    if not submitted:
+        for regex in [r'^next$', r'create (an )?account', r'sign up', r'^create$']:
             submitted = ra.js_click(page, regex, exact=False)
             if submitted: break
     log(f'  submit → {submitted!r}')
-    run.stage_done('signup_form_us', {'submitted': submitted})
+    page.wait_for_timeout(random.randint(2500, 4000))
+    # reCAPTCHA enterprise: normalmente invisible y auto-resuelta con el click real.
+    # Si seguimos en auth con iframe recaptcha presente, esperamos y re-pulsamos Next 1 vez.
+    try:
+        if 'auth.ticketmaster.com' in (page.url or '') and page.evaluate(
+                "() => !!document.querySelector('iframe[src*=\"recaptcha\"]')"):
+            log('  · reCAPTCHA iframe presente post-Next — esperando resolución (6s)…')
+            page.wait_for_timeout(6000)
+            if 'auth.ticketmaster.com' in (page.url or ''):
+                try:
+                    page.get_by_role('button', name=re.compile(r'^next$', re.I)).first.click(timeout=4000)
+                    log('  · re-click Next tras reCAPTCHA')
+                    page.wait_for_timeout(3000)
+                except Exception: pass
+    except Exception: pass
+    ok = _detect_signup_success(page)
+    run.stage_done('signup_form_us', {'submitted': submitted, 'success': ok})
+    return ok
 
 
-# ─────────────────── email OTP (patrón ES replicado) ───────────────────
+def _acknowledge_terms_us(page: Page) -> bool:
+    """Marca el checkbox 'I acknowledge… Terms of Use' del SIGN UP.
+    VERIFICADO 15-dic: el botón Next queda disabled hasta marcarlo. Soporta
+    checkbox nativo (input[type=checkbox]) y custom (click en label/elemento
+    junto al texto 'acknowledge'/'Terms of Use'). Devuelve True si quedó marcado."""
+    # 1) checkbox nativo cuyo label/padre mencione acknowledge/terms
+    checked = page.evaluate(r"""() => {
+      const boxes = Array.from(document.querySelectorAll('input[type=checkbox]'));
+      const hit = boxes.find(b => {
+        const lab = b.closest('label') || (b.id && document.querySelector(`label[for="${b.id}"]`))
+                    || b.parentElement;
+        const t = (lab ? lab.innerText : '') || b.getAttribute('aria-label') || '';
+        return /acknowledge|terms of use|agree/i.test(t);
+      });
+      if (!hit) return null;
+      if (!hit.checked) { hit.scrollIntoView({block:'center'}); hit.click(); }
+      return hit.checked || hit.getAttribute('aria-checked') === 'true';
+    }""")
+    if checked:
+        log('  ✓ checkbox términos marcado (input[type=checkbox])')
+        return True
+    # 2) custom checkbox: click en el elemento junto al texto acknowledge/terms
+    clicked = page.evaluate(r"""() => {
+      const els = Array.from(document.querySelectorAll('label, [role=checkbox], div, span'));
+      const el = els.find(e => /i acknowledge|terms of use/i.test(e.innerText || '')
+                 && (e.innerText || '').length < 400);
+      if (!el) return null;
+      const box = el.querySelector('[role=checkbox]') || el;
+      box.scrollIntoView({block:'center'}); box.click();
+      return true;
+    }""")
+    if clicked:
+        page.wait_for_timeout(400)
+        # verificación post-click
+        st = page.evaluate(r"""() => {
+          const b = document.querySelector('[role=checkbox][aria-checked]');
+          return b ? b.getAttribute('aria-checked') : null;
+        }""")
+        log(f'  ✓ click custom checkbox términos (aria-checked={st})')
+        return True
+    log('  ⚠ no se localizó checkbox de términos — el submit puede quedar bloqueado')
+    return False
+
+
+def _detect_signup_success(page: Page, wait_s: int = 8) -> bool:
+    """Heurística de éxito del alta: salir del dominio auth.ticketmaster.com
+    (redirect a /member, myaccount o www), o ausencia de errores de formulario
+    visibles tras el submit. No es infalible — si hay duda devuelve True cuando
+    no hay error visible (la cuenta se guarda igual con status creado)."""
+    deadline = time.time() + wait_s
+    while time.time() < deadline:
+        url = (page.url or '').lower()
+        if 'auth.ticketmaster.com' not in url and 'sign-in' not in url:
+            log(f'  ✓ signup: navegación fuera de auth ({url[:70]})')
+            return True
+        try:
+            err = page.evaluate(r"""() => {
+              const els = Array.from(document.querySelectorAll('[role="alert"], .error, [class*="Error"], [data-bdd*="error" i]'));
+              for (const e of els) {
+                const t = (e.innerText || '').trim();
+                if (!t) continue;
+                // Ignorar la checklist de requisitos de password ("Contain at least 12
+                // characters / requirement met") — NO es un error (falso positico 15-dic)
+                if (/requirement met|contain at least|include a|must contain/i.test(t) && !/error|invalid|incorrect/i.test(t)) continue;
+                if (/error|invalid|incorrect|already (registered|exists|in use)|try again|failed|required|must be|doesn'?t match/i.test(t)) return t.slice(0, 140);
+              }
+              return '';
+            }""")
+            if err:
+                log(f'  ⚠ signup: error visible → {err!r}')
+                return False
+        except Exception: pass
+        page.wait_for_timeout(1000)
+    # Seguimos en auth sin error visible: no concluyente, no bloqueamos el save.
+    # Diagnóstico post-Next: reCAPTCHA enterprise invisible (ver probe: iframe
+    # google.com/recaptcha/enterprise) suele resolverse sola al hacer click real;
+    # si bloquea, el estado queda aquí para análisis.
+    try:
+        diag = page.evaluate(r"""() => ({
+          url: location.href.slice(0, 120),
+          recaptcha: !!document.querySelector('iframe[src*="recaptcha"]'),
+          buttons: Array.from(document.querySelectorAll('button')).map(b =>
+            ((b.innerText || '').trim() + (b.disabled ? ' [disabled]' : '')).slice(0, 40)),
+          text: (document.body.innerText || '').slice(0, 400),
+        })""")
+        log(f'  · diag post-Next: {json.dumps(diag, ensure_ascii=False)[:400]}')
+    except Exception: pass
+    log('  ⚠ signup: sin redirect ni error tras 8s — se asume creada (no concluyente)')
+    return True
+
+
+# ─────────────────── email OTP ───────────────────
+# Diagnóstico 15-dic (run_us_20261215_152306_u3): el OTP de TM.com NO usaba un
+# remitente distinto — iCloud reescribe los from a no-reply_at_info_ticketmaster_*,
+# igual que en .es. El matcher original se quedaba corto en: (a) regex fija de 6
+# dígitos, (b) solo m.text (el código puede ir solo en HTML), (c) filtro de fecha
+# estricto sin margen de skew de reloj, (d) cero telemetría de near-misses.
+# Nuevo matcher: AGNÓSTICO al dominio (.com/.es/otro), 5-8 dígitos, text+html
+# strippeado, margen de -120s, y log de cada candidato descartado.
+
+def _strip_html(h: str) -> str:
+    h = re.sub(r'(?is)<(script|style).*?</\1>', ' ', h or '')
+    h = re.sub(r'(?s)<[^>]+>', ' ', h)
+    h = re.sub(r'&nbsp;?', ' ', h)
+    h = re.sub(r'\s+', ' ', h)
+    return h
+
+
+def _extract_otp_from_mail(subject: str, text: str, html: str) -> Optional[str]:
+    """Busca el código OTP: preferimos dígitos 5-8 cerca de 'code/código' y fuera
+    de URLs (los links de tracking de TM llevan números largos)."""
+    plain = _strip_html(html)
+    hay = f'{subject or ""} || {text or ""} || {plain}'
+    # 1) dígitos precedidos/followed por palabra clave (ventana de 60 chars)
+    for m in re.finditer(r'(.{0,60}?)\b(\d{5,8})\b(.{0,40}?)', hay):
+        ctx = (m.group(1) + m.group(3)).lower()
+        if re.search(r'code|c[oó]digo|verification|verificaci|confirm|one.?time', ctx) \
+                and 'http' not in m.group(1)[-12:].lower():
+            return m.group(2)
+    # 2) fallback: primer número 5-8 dígitos que no parezca parte de URL/ID largo
+    for m in re.finditer(r'\b(\d{5,8})\b', hay):
+        seg = hay[max(0, m.start() - 10):m.end() + 10]
+        if 'http' not in seg.lower() and not re.search(r'\d{9,}', seg.replace(m.group(1), '')):
+            return m.group(1)
+    return None
+
+
 def _poll_imap_us(user: ra.UserRow, sent_after: datetime, deadline_ts: float,
-                  seen: set) -> Optional[str]:
-    """Polling IMAP de iCloud filtrado server-side (SINCE + TEXT destinatario),
-    match exacto de destinatario y remitente/sujeto ticketmaster. Copia del
-    patrón de ra.email_otp."""
+                  seen: set, diag: list) -> Optional[str]:
+    """Polling IMAP iCloud. Filtro fuerte = match EXACTO de destinatario (el alias
+    es único por cuenta). El remitente se acepta si menciona ticketmaster en
+    from/subject/body — válido para .com y .es; si el remitente es otro pero el
+    asunto huele a código de verificación, también se acepta (con log)."""
     target_email = user.email.lower().strip()
     since_str = sent_after.strftime('%d-%b-%Y')
     criteria = f'(SINCE {since_str} TEXT "{target_email}")'
+    sent_floor = sent_after.timestamp() - 120   # margen skew de reloj
     try:
         with MailBox('imap.mail.me.com').login(user.contact_email, user.contact_pwd) as mb:
             while time.time() < deadline_ts:
@@ -321,17 +485,34 @@ def _poll_imap_us(user: ra.UserRow, sent_after: datetime, deadline_ts: float,
                     msg_dt = m.date or datetime.now(timezone.utc)
                     msg_dt = (msg_dt.replace(tzinfo=timezone.utc) if msg_dt.tzinfo is None
                               else msg_dt.astimezone(timezone.utc))
-                    if msg_dt < sent_after: continue
+                    if msg_dt.timestamp() < sent_floor: continue
                     to_emails = [t.lower().strip() for t in (m.to or [])]
-                    if target_email not in to_emails: continue
+                    if target_email not in to_emails:
+                        diag.append({'uid': m.uid, 'skip': 'to_mismatch',
+                                     'from': (m.from_ or '')[:60],
+                                     'to': list(m.to or [])[:3],
+                                     'subj': (m.subject or '')[:60], 'date': str(m.date)})
+                        continue
                     fr = (m.from_ or '').lower()
                     sj = (m.subject or '').lower()
-                    if 'ticketmaster' not in fr and 'ticketmaster' not in sj: continue
-                    body = (m.text or m.html or '')[:1500]
-                    g = re.search(r'\b(\d{6})\b', (m.subject or '') + ' ' + body)
-                    if g:
-                        log(f'  📧 OTP email match exact: to={target_email}')
-                        return g.group(1)
+                    body_txt = (m.text or '')[:4000]
+                    body_html = (m.html or '')[:8000]
+                    tm_hint = ('ticketmaster' in fr or 'ticketmaster' in sj
+                               or 'ticketmaster' in (body_txt + body_html).lower())
+                    code_hint = re.search(r'code|c[oó]digo|verification|verificaci|autenticaci', sj)
+                    if not tm_hint and not code_hint:
+                        diag.append({'uid': m.uid, 'skip': 'not_tm',
+                                     'from': (m.from_ or '')[:60],
+                                     'subj': (m.subject or '')[:60], 'date': str(m.date)})
+                        continue
+                    otp = _extract_otp_from_mail(m.subject or '', body_txt, body_html)
+                    if otp:
+                        log(f'  📧 OTP email: to={target_email} from={fr[:40]} subj={sj[:40]}')
+                        return otp
+                    diag.append({'uid': m.uid, 'skip': 'no_code_extracted',
+                                 'from': (m.from_ or '')[:60],
+                                 'subj': (m.subject or '')[:60], 'date': str(m.date)})
+                    log(f'  ⚠ mail TM sin código extraíble (uid={m.uid} subj={sj[:50]!r})')
                 time.sleep(0.7)
     except Exception as e:
         log(f'  imap login err: {e}')
@@ -339,8 +520,9 @@ def _poll_imap_us(user: ra.UserRow, sent_after: datetime, deadline_ts: float,
 
 
 def email_otp_us(page: Page, user: ra.UserRow, run: ra.RunState) -> bool:
-    """TM.com suele enviar el OTP de verificación de email automáticamente tras el
-    alta. Si hay botón 'verify/resend', lo pulsamos; si no, solo hacemos polling.
+    """TM.com envía el OTP de verificación de email automáticamente tras el alta.
+    Si hay botón 'verify/resend', lo pulsamos; si no, solo hacemos polling IMAP.
+    Devuelve True si el OTP se recibió (y se pintó si había campo).
     TODO(US-SELECTOR): textos hipotéticos del paso de verificación."""
     sent_at = datetime.now(timezone.utc)
     for regex in [r'verify my email', r'verify (e-?mail|email)', r'resend',
@@ -350,10 +532,11 @@ def email_otp_us(page: Page, user: ra.UserRow, run: ra.RunState) -> bool:
             log(f'  click verificar email → {clicked!r}')
             break
     seen: set = set()
+    diag: list = []
     deadline = time.time() + EMAIL_OTP_TIMEOUT_S
     last_resend = 0.0
     while time.time() < deadline:
-        otp = _poll_imap_us(user, sent_at, time.time() + 20, seen)
+        otp = _poll_imap_us(user, sent_at, time.time() + 20, seen, diag)
         if otp:
             log(f'  ✓ OTP email: {otp}')
             # Pintar el OTP en la página (los inputs OTP de TM suelen ser 6 boxes o 1 input)
@@ -368,12 +551,14 @@ def email_otp_us(page: Page, user: ra.UserRow, run: ra.RunState) -> bool:
                 ok = ra.paste_otp_robust(page, otp_inp, otp, label='email-OTP')
                 page.wait_for_timeout(500)
                 ra.js_click(page, r'verify|confirm|submit|next|continuar', exact=False)
-            run.stage_done('email_otp_us', {'otp': otp, 'pasted': ok})
-            return ok or True   # si TM no pidió pintarlo (verificación silenciosa), ok igual
+            run.stage_done('email_otp_us', {'otp': otp, 'pasted': ok, 'diag': diag[-10:]})
+            return True
         if time.time() - last_resend > EMAIL_OTP_RESEND_EVERY_S:
             ra.js_click(page, r'resend|send.*(new )?code|reenviar', exact=False)
             last_resend = time.time()
-    run.stage_done('email_otp_us', {'otp': None})
+    log(f'  ⏱ email OTP no llegó en {EMAIL_OTP_TIMEOUT_S}s '
+        f'({len(diag)} candidatos descartados — ver run json diag)')
+    run.stage_done('email_otp_us', {'otp': None, 'diag': diag[-20:]})
     return False
 
 
@@ -386,9 +571,29 @@ def _extract_code_from_sms(sms_list) -> Optional[str]:
     return None
 
 
+_PHONE_INPUT_SELECTORS = [
+    'input[name*="phone" i]', 'input#phone', 'input[aria-label*="phone" i]',
+    'input[placeholder*="phone" i]', 'input[type="tel"]',
+]
+
+
+def _find_phone_input_us(page: Page, timeout_ms: int = 6000):
+    return _find_input_us(page, _PHONE_INPUT_SELECTORS, timeout_ms=timeout_ms)
+
+
 def phone_us(page: Page, user: ra.UserRow, run: ra.RunState) -> Optional[dict]:
-    """Compra número US y espera el SMS. Devuelve phone_info o None.
-    Los dígitos son 10 (sin +1), que es lo que TM.com espera en su campo."""
+    """Añade y verifica teléfono US SOLO si TM.com muestra un campo de teléfono.
+    El alta en TM.com no requiere teléfono: si no hay campo visible, NO se compra
+    ningún número (lección run 15-dic: se compró un número que nunca se envió a TM).
+    Devuelve phone_info o None (None = 'no requerido', no es fallo)."""
+    phone_inp = _find_phone_input_us(page, timeout_ms=10000)
+    if not phone_inp:
+        log('  · TM.com no muestra campo de teléfono — NO se compra número '
+            '(el alta no lo requiere). Siguiente paso: verificar email en otro momento.')
+        run.stage_done('phone_us', {'skipped': 'no_phone_field'})
+        return None
+    log('  ✓ campo teléfono visible — se procede a comprar número US')
+
     last_err = None
     for cycle in range(1, PHONE_CYCLES + 1):
         log(f'── phone cycle {cycle}/{PHONE_CYCLES} ──')
@@ -405,22 +610,10 @@ def phone_us(page: Page, user: ra.UserRow, run: ra.RunState) -> Optional[dict]:
             digits = digits[1:]                # 10 dígitos US
         log(f'  ✓ número US {phone_full} (provider={provider}, order={order_id})')
 
-        # Abrir flujo de añadir teléfono si TM lo pide explícitamente
-        # TODO(US-SELECTOR): la ruta 'add phone' tras el alta es hipotética; si la
-        # cuenta queda verificada sin teléfono, el formulario puede pedirlo luego.
-        phone_inp = _find_input_us(page, [
-            'input[name*="phone" i]', 'input#phone', 'input[aria-label*="phone" i]',
-            'input[placeholder*="phone" i]', 'input[type="tel"]',
-        ], timeout_ms=6000)
-
-        if phone_inp:
-            ra.human_type(phone_inp, digits)
-            page.wait_for_timeout(random.randint(400, 800))
-            ra.js_click(page, r'send code|text me|verify|continuar|continue|next|send',
-                        exact=False)
-        else:
-            log('  ⚠ no se encontró campo teléfono visible — ¿TM.com no lo pide ahora? '
-                'seguimos esperando el SMS igualmente por si el campo aparece')
+        ra.human_type(phone_inp, digits)
+        page.wait_for_timeout(random.randint(400, 800))
+        ra.js_click(page, r'send code|text me|verify|continuar|continue|next|send',
+                    exact=False)
 
         # Espera del SMS con re-check de campo
         deadline = time.time() + SMS_TIMEOUT_S
@@ -430,16 +623,8 @@ def phone_us(page: Page, user: ra.UserRow, run: ra.RunState) -> Optional[dict]:
             code = _extract_code_from_sms(res.get('sms') or res.get('codes'))
             if code:
                 break
-            if not phone_inp:
-                phone_inp = _find_input_us(page, [
-                    'input[name*="phone" i]', 'input#phone',
-                    'input[aria-label*="phone" i]', 'input[type="tel"]',
-                ], timeout_ms=1000)
-                if phone_inp:
-                    ra.human_type(phone_inp, digits)
-                    page.wait_for_timeout(400)
-                    ra.js_click(page, r'send code|text me|verify|continue|next|send',
-                                exact=False)
+            if not phone_inp or not phone_inp.is_visible(timeout=200):
+                phone_inp = _find_phone_input_us(page, timeout_ms=1000)
             time.sleep(4)
 
         if not code:
@@ -477,8 +662,11 @@ def phone_us(page: Page, user: ra.UserRow, run: ra.RunState) -> Optional[dict]:
 
 # ─────────────────── persistencia ───────────────────
 def save_account_us(user: ra.UserRow, phone_info: Optional[dict], run: ra.RunState,
-                    artifacts: dict) -> dict:
-    """Alta en account_manager (datos/cuentas/accounts.json) con site='us'."""
+                    artifacts: dict, status: str = 'created_unverified') -> dict:
+    """Alta inmediata en account_manager (datos/cuentas/accounts.json) con
+    site='us'. Se llama EN CUANTO el submit de create-account tiene éxito — ANTES
+    del email OTP y del teléfono — para no perder la cuenta si el proceso muere
+    a mitad (lección 15-dic). status: 'created_unverified' o 'success'."""
     label = f"U{user.n} · {user.first} {user.last} · {user.email} [US]"
     payload = {
         'label': label,
@@ -500,20 +688,20 @@ def save_account_us(user: ra.UserRow, phone_info: Optional[dict], run: ra.RunSta
         'storage_state_file': artifacts.get('state_file'),
         'notes': (f'Registro EXPERIMENTAL ticketmaster.com (TM_SITE=us) '
                   f'{datetime.now().strftime("%Y-%m-%d %H:%M")} en perfil {run.profile}.'),
-        'status': 'active',
+        'status': status,
         'site': SITE,
         'purchase_ready': bool(phone_info),
         'registration_completed_at': datetime.now(timezone.utc).isoformat(),
         'source': f'plantilla_tm.csv row {user.n}',
     }
     acc = am.account_manager.add_account(payload)
-    log(f'  ✓ account_id={acc["id"]} site=us')
+    log(f'  ✓ account_id={acc["id"]} site=us status={status}')
     try:
         import accounts_csv_sync
         accounts_csv_sync.sync_out()
     except Exception as e:
         log(f'  ⚠ csv sync err: {e}')
-    run.stage_done('account_saved_us', {'account_id': acc['id']})
+    run.stage_done('account_saved_us', {'account_id': acc['id'], 'status': status})
     return acc
 
 
@@ -533,24 +721,58 @@ def register_one_us(row_idx: int, *, override_first=None, override_last=None,
     run.stage_done('start_us', {'site': SITE, 'email': user.email})
 
     ctx = page = None
+    acc = None
     phone_info = None
+    email_verified = False
     try:
         if not ra.imap_health_check(user.contact_email, user.contact_pwd):
             raise RuntimeError('imap_unreachable')
         ctx, page, prof, port = open_profile_us(burned_acc, run)
         goto_signup_us(page, run)
-        fill_signup_form_us(page, user, run)
-        if not email_otp_us(page, user, run):
-            log('  ⚠ email OTP no verificado a tiempo — se continúa igualmente '
-                '(TM.com puede pedirlo luego al añadir teléfono)')
-        phone_info = phone_us(page, user, run)
+        if not fill_signup_form_us(page, user, run):
+            raise RuntimeError('signup_submit_failed: error de formulario visible tras submit')
+
+        # 1) GUARDAR INMEDIATAMENTE tras el alta — status created_unverified.
+        #    No esperar al OTP ni al teléfono: si el proceso muere, la cuenta existe.
         artifacts = {}
         try:
             artifacts = ra.save_artifacts(ctx, run)
         except Exception as e:
             log(f'  ⚠ save_artifacts err (no fatal): {e}')
-        acc = save_account_us(user, phone_info, run, artifacts)
-        run.final = {'account_id': acc['id'], 'phone': (phone_info or {}).get('phone')}
+        acc = save_account_us(user, None, run, artifacts, status='created_unverified')
+
+        # 2) Verificación email OTP (agnóstica a dominio). Si verifica → success.
+        email_verified = email_otp_us(page, user, run)
+        if email_verified and acc:
+            try:
+                am.account_manager.update_account(acc['id'], {'status': 'success'})
+                acc['status'] = 'success'
+                log('  ✓ status → success (email verificado)')
+            except Exception as e:
+                log(f'  ⚠ update status err: {e}')
+
+        # 3) Teléfono: SOLO si TM.com muestra campo de teléfono (sin campo, no se compra)
+        phone_info = phone_us(page, user, run)
+        if phone_info and acc:
+            try:
+                am.account_manager.update_account(acc['id'], {
+                    'phone_prefix': '+1',
+                    'phone': phone_info['phone_digits'],
+                    'phone_full': phone_info['phone'],
+                    'phone_provider': phone_info['provider'],
+                    'phone_order_id': phone_info['order_id'],
+                    'phone_sms_code': phone_info['sms_code'],
+                    'phone_verified_at': phone_info['verified_at'],
+                    'purchase_ready': True,
+                })
+                log('  ✓ teléfono asociado a la cuenta')
+            except Exception as e:
+                log(f'  ⚠ update phone err: {e}')
+
+        run.final = {'account_id': acc['id'] if acc else None,
+                     'status': (acc or {}).get('status'),
+                     'email_verified': email_verified,
+                     'phone': (phone_info or {}).get('phone')}
         run.success = True
     except Exception as e:
         err = str(e)
@@ -561,8 +783,6 @@ def register_one_us(row_idx: int, *, override_first=None, override_last=None,
         except Exception: pass
     finally:
         try:
-            if page is not None and phone_info is None:
-                log('  · run sin teléfono verificado — limpieza de perfil')
             ra.close_profile(run)
         except Exception as e:
             log(f'  ⚠ close_profile err: {e}')
