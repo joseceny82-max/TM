@@ -1270,7 +1270,9 @@ def register_one_us(row_idx: int, *, override_first=None, override_last=None,
             body = (page.evaluate('()=>document.body.innerText') or '')[:1500]
             low = body.lower()
             signed_out = ('sign in/register' in low
-                          or ('sign in' in low and 'sign out' not in low))
+                          or ('sign in' in low and 'sign out' not in low
+                              and 'welcome back' not in low
+                              and 'passkey' not in low))
             member_accessible = not signed_out
             _mini_diag(page, 'member_state', f'member_accessible={member_accessible}')
         except Exception as e:
