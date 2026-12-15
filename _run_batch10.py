@@ -27,6 +27,18 @@ def log(msg):
         f.write(line + '\n')
 
 
+def _used_us_emails() -> set:
+    """Emails que ya tienen cuenta US en accounts.json — nunca reencolarlos:
+    TM rechaza el signup ('already registered') y la fila jamás llegaría al teléfono."""
+    out = set()
+    for a in _list_accounts():
+        if (a.get('site') or '').lower() == 'us':
+            for k in ('tm_email', 'email'):
+                em = (a.get(k) or '').strip()
+                if em: out.add(em)
+    return out
+
+
 def fresh_rows(skip_emails: set, want: int = 10):
     """Devuelve lista de tuplas (row_number, email, name).
     TM_START_ROW (env, default 3) — empezar desde esa fila.
@@ -231,7 +243,7 @@ def main():
     completed_emails = set()  # emails ya contados como éxito (para no duplicar entre slots)
     in_flight = []   # list of {proc, row, email, name, log_path, started_at}
     queued_emails = set()
-    pending = fresh_rows(set(), want=TARGET_SUCCESSES * 3)  # buffer
+    pending = fresh_rows(_used_us_emails(), want=TARGET_SUCCESSES * 3)  # buffer
     log(f"Pool de {SLOTS} slots · TARGET={TARGET_SUCCESSES} éxitos · {len(pending)} candidatas en buffer")
     log(f"  (verify por timestamp accounts.json — corrige bug email-pool-claim)")
 
@@ -322,7 +334,7 @@ def main():
                 else:
                     pool_exhaust_consec = 0
                 # Refill: añadir 1 nueva fila al buffer
-                more = fresh_rows(queued_emails, want=1)
+                more = fresh_rows(queued_emails | _used_us_emails(), want=1)
                 if more:
                     pending.append(more[0])
                     log(f"     ↻ refill candidata: fila {more[0][0]} {more[0][1][:30]}")

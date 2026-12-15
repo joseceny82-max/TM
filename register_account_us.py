@@ -951,11 +951,20 @@ def phone_us(page: Page, user: ra.UserRow, run: ra.RunState) -> Optional[dict]:
     page.wait_for_timeout(random.randint(900, 1600))
     _accept_consent_us(page)   # el banner Ketch puede aparecer también aquí
 
-    # Localizar campo ANTES de comprar (norma: no quemar órdenes)
+    # Localizar campo ANTES de comprar (norma: no quemar órdenes).
+    # Si no aparece en 15s: re-click "Add My Phone" 1 vez (el primer click puede
+    # perderse por el banner de consent/overlay) y esperar otros 10s.
     phone_inp = _find_phone_input_us(page, timeout_ms=15000)
     if not phone_inp:
-        log('  ⚠ se pulsó Add My Phone pero no apareció campo de teléfono visible '
-            'en 15s — no se compra número')
+        log('  ⚠ campo teléfono no visible en 15s — re-click "Add My Phone" (1 vez)')
+        _accept_consent_us(page)
+        re_clicked = ra.js_click(page, ADD_MY_PHONE_RE, exact=False)
+        log(f'  · re-click Add My Phone → {re_clicked!r}')
+        page.wait_for_timeout(random.randint(800, 1500))
+        phone_inp = _find_phone_input_us(page, timeout_ms=10000)
+    if not phone_inp:
+        log('  ⚠ no apareció campo de teléfono tras re-click — no se compra número')
+        _dump_ui_state(page, 'no_phone_field')
         run.stage_done('phone_us', {'skipped': 'no_phone_field'})
         return None
     log('  ✓ campo teléfono visible — se procede a la compra del número US')
@@ -1177,6 +1186,220 @@ def save_account_us(user: ra.UserRow, phone_info: Optional[dict], run: ra.RunSta
     return acc
 
 
+# ─────────────────── método de pago (cuenta operativa para comprar) ───────────────────
+# TODO(US-SELECTOR): la estructura de /member de TM.com y del form de tarjeta son
+# hipótesis razonables (mismo identity stack, convención data-bdd). Cualquier
+# fallo deja diag en el log para fijar selectores reales. NUNCA se hacen compras
+# reales: solo añadir el método de pago. 3DS/banco → pending_3ds, no se resuelve.
+_PAYMENT_LINK_RE = r'payment options|payment methods|my payments|billing|my cards|wallet'
+# /member/payment_methods NO existe en TM.com (404). Candidatas directas:
+_CARD_URLS = ('https://www.ticketmaster.com/myaccount/payment',
+              'https://www.ticketmaster.com/myaccount',
+              'https://account.ticketmaster.com')
+
+
+def _payment_screenshot(run: ra.RunState, page) -> Optional[str]:
+    try:
+        shot_dir = os.path.join(ra.RUNS_DIR, 'screenshots')
+        os.makedirs(shot_dir, exist_ok=True)
+        p = os.path.join(shot_dir, f'{run.run_id}_payment.png')
+        page.screenshot(path=p)
+        log(f'  📸 payment: {p}')
+        return p
+    except Exception as e:
+        log(f'  ⚠ payment screenshot err: {str(e)[:60]}')
+        return None
+
+
+def payment_setup_us(page: Page, user: ra.UserRow, run: ra.RunState) -> Optional[dict]:
+    """Añade la tarjeta de la fila como método de pago con la sesión iniciada.
+    Devuelve {'payment_added': True/False/'pending_3ds', 'card_last4': ...} o
+    None si no se pudo ni intentar. TODO(US-SELECTOR): form hipotético."""
+    last4 = re.sub(r'\D', '', user.card_number or '')[-4:] or None
+
+    # 1) Localizar la gestión de métodos de pago.
+    # Estrategia (evidencia: /member/payment_methods NO existe en TM.com; la home
+    # de miembro enlaza "My Account" en el footer → página de cuenta → pagos):
+    #   1. click "My Account" del footer (href a /myaccount o account.ticketmaster.com)
+    #   2. en la página de cuenta, diag de links y click "Payment Options|…"
+    #   3. URLs directas candidatas como último recurso (404 → siguiente)
+    def _looks_like_payments(pg) -> bool:
+        try:
+            body = (pg.evaluate('()=>document.body.innerText') or '')[:1500].lower()
+            if 'could not be found' in body or 'page you requested' in body:
+                return False
+            if re.search(r'payment|billing|wallet|card', (pg.url or '').lower()):
+                return True
+            return pg.locator('input[name*="card" i], input#card-number, '
+                              'input[placeholder*="card" i], '
+                              'text=/add (a )?(card|payment)/i').first.is_visible(timeout=1200)
+        except Exception:
+            return False
+
+    found = None
+    try:
+        if 'ticketmaster.com' not in (page.url or ''):
+            page.goto(HOME_URL, wait_until='domcontentloaded', timeout=20000)
+            page.wait_for_timeout(2500)
+        # (1) "My Account" del footer
+        myacct = page.evaluate(r"""() => {
+          const els = Array.from(document.querySelectorAll('footer a, a'))
+            .filter(e => e.offsetParent !== null);
+          const el = els.find(e => /^\s*my account\s*$/i.test((e.innerText || '').trim())
+                 || /\/myaccount|account\.ticketmaster\.com/i.test(e.getAttribute('href') || ''));
+          if (!el) return null;
+          el.click(); return (el.innerText || '').trim().slice(0, 40);
+        }""")
+        if myacct:
+            log(f'  ✓ footer "My Account" → "{myacct}"')
+            page.wait_for_timeout(3500)
+        # (2) link de pagos en la página de cuenta (con diag de links)
+        pay_link = page.evaluate(rf"""() => {{
+          const els = Array.from(document.querySelectorAll('a, button, [role=link], [role=button], [role=menuitem]'))
+            .filter(e => e.offsetParent !== null && !e.disabled);
+          const el = els.find(e => /{_PAYMENT_LINK_RE}/i.test(e.innerText || ''));
+          if (!el) return null;
+          el.click(); return (el.innerText || '').trim().slice(0, 50);
+        }}""")
+        if pay_link:
+            log(f'  ✓ link pagos en cuenta → "{pay_link}"')
+            page.wait_for_timeout(3000)
+            found = pay_link
+        else:
+            log('  · sin link de pagos visible en la página de cuenta — links: '
+                + str(page.evaluate(r"""() => Array.from(document.querySelectorAll('a'))
+                    .filter(e => e.offsetParent !== null)
+                    .map(e => (e.innerText || '').trim()).filter(t => t && t.length < 40)
+                    .slice(0, 20)""")))
+    except Exception as e:
+        log(f'  ⚠ payment locate err: {str(e)[:80]}')
+    # (3) URLs directas candidatas (la primera válida gana)
+    if not found or not _looks_like_payments(page):
+        for url in _CARD_URLS:
+            try:
+                page.goto(url, wait_until='domcontentloaded', timeout=15000)
+                page.wait_for_timeout(2500)
+                if _looks_like_payments(page):
+                    found = url
+                    break
+            except Exception:
+                continue
+    if not found:
+        log('  ⚠ no se localizó la gestión de pagos — diag:')
+        _dump_ui_state(page, 'payment_not_found')
+        _payment_screenshot(run, page)
+        run.stage_done('payment_setup_us', {'payment_added': False,
+                                            'reason': 'payment_page_not_found'})
+        return {'payment_added': False, 'card_last4': last4}
+
+    # (4) Alta de tarjeta si no hay ninguna guardada. Los campos pueden vivir
+    # dentro de un IFRAME de pasarela: _find_input_us ya busca en TODOS los
+    # frames (incl. cross-origin, que playwright atraviesa con locator).
+    add = ra.js_click(page, r'add (a )?(card|payment method)|add new card|add payment|\+ add',
+                      exact=False)
+    if add and add != 'navigated':
+        log(f'  ✓ click alta tarjeta → {add!r}')
+        page.wait_for_timeout(2000)
+        try:   # la pasarela puede montar el iframe tarde
+            page.wait_for_selector('iframe', timeout=5000)
+            page.wait_for_timeout(1000)
+        except Exception:
+            pass
+
+    # 2) Rellenar campos con tipeo humano verificado
+    digits = re.sub(r'\D', '', user.card_number or '')
+    fields = [
+        (['input[name*="cardnumber" i]', 'input#card-number',
+          'input[name*="card_number" i]', 'input[name*="cardNumber"]',
+          'input[placeholder*="card number" i]', 'input[autocomplete="cc-number"]',
+          'iframe input[name*="card" i]'], digits, 'card number'),
+        (['input[name*="holder" i]', 'input#card-holder-name',
+          'input[placeholder*="name on card" i]', 'input[autocomplete="cc-name"]',
+          'input[name*="nameOnCard" i]'], user.card_holder, 'holder'),
+        (['input[name*="cvv" i]', 'input#cvv', 'input[placeholder*="cvv" i]',
+          'input[name*="csc" i]', 'input[autocomplete="cc-csc"]'],
+         user.card_cvv, 'cvv'),
+        (['input[name*="zip" i]', 'input#zip', 'input[placeholder*="zip" i]',
+          'input[autocomplete="postal-code"]'], user.postal, 'zip'),
+    ]
+    filled = 0
+    for sels, val, label in fields:
+        if not val:
+            continue
+        inp = _find_input_us(page, sels, timeout_ms=4000)
+        if inp and _human_type_verified(inp, val, f'card {label}'):
+            filled += 1
+    # Expiración: selects mes/año, o input único MM/AA
+    exp_done = False
+    for sels, val in (
+        (['select[name*="month" i]', 'select#expiration-month',
+          'select[autocomplete="cc-exp-month"]'], user.card_month),
+        (['select[name*="year" i]', 'select#expiration-year',
+          'select[autocomplete="cc-exp-year"]'], user.card_year),
+    ):
+        sel = None
+        for s in sels:
+            try:
+                c = page.locator(s).first
+                if c.is_visible(timeout=500):
+                    sel = c; break
+            except Exception:
+                pass
+        if sel is not None:
+            ok = False
+            for opt in ({'label': str(val)}, {'value': str(val)},
+                        {'index': int(val) - 1 if str(val).isdigit() else 0}):
+                try:
+                    sel.select_option(**opt); ok = True; break
+                except Exception:
+                    pass
+            exp_done = exp_done or ok
+    if not exp_done:
+        exp_inp = _find_input_us(page,
+                                 ['input[name*="expir" i]', 'input[placeholder*="mm" i]',
+                                  'input[autocomplete="cc-exp"]'], timeout_ms=3000)
+        if exp_inp and user.card_month and user.card_year:
+            exp = f'{int(user.card_month):02d}/{str(user.card_year)[-2:]}'
+            exp_done = _human_type_verified(exp_inp, exp, 'card expiry')
+    log(f'  · campos tarjeta: {filled}/4 + exp={"ok" if exp_done else "no"}')
+
+    # 3) Guardar
+    saved = ra.js_click(page, r'save card|save|add card|continue', exact=False)
+    log(f'  save payment → {saved!r}')
+    page.wait_for_timeout(6000)
+
+    # 3DS / verificación bancaria: NO resolver — screenshot + pending_3ds
+    try:
+        is3ds = page.evaluate(r"""() => {
+          if (document.querySelector('iframe[src*="3ds"], iframe[src*="acs"], iframe[id*="challenge"], iframe[name*="challenge"]')) return true;
+          return /3-?d secure|verify with your bank|additional verification|authentication required/i.test(document.body.innerText || '');
+        }""")
+    except Exception:
+        is3ds = False
+    if is3ds:
+        _payment_screenshot(run, page)
+        log('  ⚠ verificación 3DS/banco detectada — NO se resuelve; payment_added=pending_3ds')
+        run.stage_done('payment_setup_us', {'payment_added': 'pending_3ds',
+                                            'card_last4': last4})
+        return {'payment_added': 'pending_3ds', 'card_last4': last4}
+
+    # 4) Verificar resultado: la tarjeta (últimos 4) visible en la lista
+    try:
+        body = (page.evaluate('()=>document.body.innerText') or '')[:4000]
+        ok = bool(last4) and last4 in re.sub(r'[\s-]', '', body)
+    except Exception:
+        ok = False
+    _payment_screenshot(run, page)
+    if ok:
+        log(f'  ✓ tarjeta ****{last4} visible en métodos de pago')
+        run.stage_done('payment_setup_us', {'payment_added': True, 'card_last4': last4})
+        return {'payment_added': True, 'card_last4': last4}
+    log('  ⚠ tarjeta no confirmada en la lista — diag:')
+    _dump_ui_state(page, 'payment_card_not_listed')
+    run.stage_done('payment_setup_us', {'payment_added': False, 'card_last4': last4})
+    return {'payment_added': False, 'card_last4': last4}
+
+
 # ─────────────────── pipeline ───────────────────
 def register_one_us(row_idx: int, *, override_first=None, override_last=None,
                     burned: Optional[set] = None) -> ra.RunState:
@@ -1277,12 +1500,27 @@ def register_one_us(row_idx: int, *, override_first=None, override_last=None,
             _mini_diag(page, 'member_state', f'member_accessible={member_accessible}')
         except Exception as e:
             log(f'  ⚠ member state read err (no fatal): {str(e)[:60]}')
+        # 6) MÉTODO DE PAGO: DESHABILITADO por orden expresa del usuario
+        #    ("no quiero guardar tarjeta", 15-dic). La tarjeta se introduce en
+        #    el checkout de cada compra. La función payment_setup_us se conserva
+        #    en el módulo por si se reactiva, pero NO se invoca.
+        payment_res = None
         if acc:
             try:
-                am.account_manager.update_account(acc['id'],
-                                                  {'member_accessible': member_accessible})
+                patch = {'member_accessible': member_accessible}
+                if payment_res:
+                    pa = payment_res.get('payment_added')
+                    if pa is True:
+                        patch.update({'payment_added': True,
+                                      'card_last4': payment_res.get('card_last4'),
+                                      'purchase_ready': True})
+                    elif pa:
+                        patch.update({'payment_added': pa})
+                    else:
+                        patch.update({'payment_added': False})
+                am.account_manager.update_account(acc['id'], patch)
             except Exception as e:
-                log(f'  ⚠ update member_accessible err: {e}')
+                log(f'  ⚠ update final err: {e}')
         try:
             shot_dir = os.path.join(ra.RUNS_DIR, 'screenshots')
             os.makedirs(shot_dir, exist_ok=True)
@@ -1294,7 +1532,8 @@ def register_one_us(row_idx: int, *, override_first=None, override_last=None,
         usable = (bool(email_verified) and bool(phone_info)) or member_accessible
         log(f'🏁 CUENTA COMPLETA phone={(phone_info or {}).get("phone")} '
             f'email_verified={email_verified} phone_verified={bool(phone_info)} '
-            f'member_accessible={member_accessible} usable={usable}')
+            f'member_accessible={member_accessible} '
+            f'payment_added={(payment_res or {}).get("payment_added")} usable={usable}')
         page.wait_for_timeout(8000)
 
         run.final = {'account_id': acc['id'] if acc else None,
@@ -1348,8 +1587,8 @@ def self_test() -> dict:
     out = {'ok': True, 'checks': {}, 'errors': []}
     for fn in ('open_profile_us', 'goto_signup_us', 'fill_signup_form_us',
                'email_otp_us', 'phone_us', 'save_account_us', 'register_one_us',
-               '_verify_email_after_phone', '_send_code_us', '_dump_ui_state',
-               '_reload_factor_verified', '_verify_factor_primary',
+               'payment_setup_us', '_verify_email_after_phone', '_send_code_us',
+               '_dump_ui_state', '_reload_factor_verified', '_verify_factor_primary',
                '_continue_after_verified', '_click_dialog_confirm', '_mini_diag'):
         present = fn in globals() and callable(globals()[fn])
         out['checks'][f'fn:{fn}'] = present
