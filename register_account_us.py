@@ -690,6 +690,10 @@ def _human_type_verified(inp, text: str, label: str = '') -> bool:
     """Tipeo HUMANO carácter a carácter con verificación de input_value.
     NUNCA fill() JS (norma explícita del flujo US). Reintenta 1 vez."""
     text = str(text)
+    import re as _re
+    # Los inputs con máscara (p.ej. teléfono US) auto-formatean: "(225) 287-3779".
+    # Para textos numéricos se compara por dígitos; el resto, comparación exacta.
+    numeric = text.isdigit()
     for attempt in (1, 2):
         try:
             inp.click()
@@ -697,7 +701,8 @@ def _human_type_verified(inp, text: str, label: str = '') -> bool:
                 inp.press('Backspace')
             ra.human_type(inp, text)
             got = (inp.input_value() or '').strip()
-            if got == text:
+            ok = (_re.sub(r'\D', '', got) == text) if numeric else (got == text)
+            if ok:
                 log(f'  ✓ {label} tipeado y verificado (value="{got}")')
                 return True
             log(f'  ⚠ {label} value="{got}" != "{text}" (intento {attempt})')
