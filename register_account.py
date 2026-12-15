@@ -56,7 +56,7 @@ PLANTILLA = os.path.join(ROOT, 'plantilla_tm.csv')
 RUNS_DIR = os.path.join(ROOT, 'datos', 'buy', 'runs')
 COOKIES_DIR = os.path.join(ROOT, 'datos', 'cookies')
 SESSIONS_DIR = os.path.join(ROOT, 'datos', 'sessions')
-SMS_TIMEOUT_S = 240  # antes 180s — smspool Spain: cola actual entrega a 120-200s; 47% timeouts con 180s en batch 7-nov
+SMS_TIMEOUT_S = 1000  # la orden smspool vive 1200s: esperar casi toda su vida antes de descartar el número (15-dic: SMS de TM llegando >4min o nunca; cancelar a 240s quemaba números que habrían recibido SMS)
 SMS_RESEND_EXTRA_S = 120  # espera extra tras pedir a TM que reenvíe el SMS al mismo número
 # Failover de provider: tras N timeouts consecutivos del MISMO provider en una
 # fila, forzar la rotación para que el siguiente buy use otro provider distinto.
@@ -1856,12 +1856,13 @@ def _phone_relentless_inner(page: Page, user: UserRow, phone_inp, run: RunState,
         poll_interval = 2.0
         poll_round = 0
         while time.time() < deadline and not sms_code:
-            # Política usuario: si TM ya reenvió el SMS (2ª petición) y tampoco
-            # llega en su ventana, este número se da por muerto YA — cancelar y
-            # pedir OTRO, sin esperar el timeout completo del primer intento.
+            # Política 15-dic: tras el reenvío consumido NO se descarta el número —
+            # se sigue en polling pasivo hasta el deadline (~1000s, vida de la orden
+            # smspool). Antes el break a los ~240s quemaba números que habrían
+            # recibido el SMS a destiempo y alimentaba el harvest-ban de smspool.
             if sms_resent and resend_hard_deadline and time.time() > resend_hard_deadline:
-                log(f'  ⏰ reenvío consumido sin SMS ({SMS_RESEND_EXTRA_S}s) — número descartado, se pedirá OTRO')
-                break
+                log(f'  ⏰ reenvío consumido sin SMS ({SMS_RESEND_EXTRA_S}s) — se MANTIENE el número en polling pasivo hasta el timeout ({SMS_TIMEOUT_S}s)')
+                resend_hard_deadline = None
             # TM a veces no entrega el primer SMS. Su enlace "puedes pedir uno
             # nuevo" solo se activa al acabar una cuenta atrás (~120 s): sondear
             # cada 5 s, pulsarlo una vez y dar SMS_RESEND_EXTRA_S más al reenvío.
@@ -3126,7 +3127,7 @@ def _dismiss_ketch_consent(page):
 # (eng_iDdARyv00sHo en minúscula crea un perfil con motor inexistente y /open
 # falla con 500 "El perfil no tiene motor asignado"). Se normaliza solo para
 # las comparaciones de marca.
-SILENT_ENGINE = os.environ.get('TM_SILENT_ENGINE', 'brave').strip()
+SILENT_ENGINE = os.environ.get('TM_SILENT_ENGINE', 'eng_iDdARyv00sHo').strip()  # Camoufox por defecto: el único motor que pasa sendSmsOtp sin detección (15-dic)
 # Operadores cuyas IPs TM bloquea siempre ("Su sesión se ha suspendido"):
 # AS200845 Avatel — 3 de 3 perfiles bloqueados el 2026-11-07.
 SILENT_BLOCKED_ASNS = tuple(a.strip().upper() for a in
