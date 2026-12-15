@@ -623,8 +623,29 @@ def email_otp_us(page: Page, user: ra.UserRow, run: ra.RunState) -> bool:
                 run.stage_done('email_otp_us', {'otp': otp, 'pasted': False,
                                                 'diag': diag[-10:]})
                 return False
+            # VERIFICACIÓN POST-VERIFY: TM debe confirmar que el email quedó
+            # verificado. Fallo visible → 1 reintento (re-pegado + confirm);
+            # persistencia → email_verified=False.
+            conf = _confirm_outcome(page, r'email (was )?verified|verified.{0,40}email|'
+                                          r'you.?re (all )?set|thank you|confirmed')
+            _mini_diag(page, 'email_confirm', conf)
+            if conf is False:
+                log('  ⚠ TM rechazó el OTP email — reintento 1 vez')
+                inp_r = _find_input_us(page, otp_sels, timeout_ms=4000)
+                if inp_r and ra.paste_otp_robust(page, inp_r, otp, label='email-OTP(retry)'):
+                    page.wait_for_timeout(500)
+                    ra.js_click(page, r'verify code|verify my email|verify|confirm',
+                                exact=True)
+                    conf = _confirm_outcome(page, r'email (was )?verified|verified.{0,40}email|'
+                                                  r'you.?re (all )?set|thank you|confirmed')
+                    _mini_diag(page, 'email_confirm_retry', conf)
+            if conf is False:
+                log('  ❌ TM rechazó el OTP email tras reintento — email_verified=False')
+                run.stage_done('email_otp_us', {'otp': otp, 'pasted': True,
+                                                'confirmed': False, 'diag': diag[-10:]})
+                return False
             run.stage_done('email_otp_us', {'otp': otp, 'pasted': True,
-                                            'diag': diag[-10:]})
+                                            'confirmed': True, 'diag': diag[-10:]})
             return True
         if time.time() - last_resend > EMAIL_OTP_RESEND_EVERY_S:
             ra.js_click(page, r'resend|send.*(new )?code|reenviar', exact=False)
@@ -678,7 +699,12 @@ def _find_phone_input_us(page: Page, timeout_ms: int = 6000):
 # /member) y este paso se queda sin botón. La compra del número se hace SOLO
 # tras localizar el campo de teléfono visible — nunca antes.
 ADD_MY_PHONE_RE = r'add my phone|add phone|add a phone|añadir tel[eé]fono'
-SEND_CODE_RE = r'send code|get code|text me|send(ing)? (the )?code'
+# VERIFICADO en diag vivo: el botón de envío del form ASVD es "Add Number"
+# con data-bdd="asvd-submit-button" (Cancel = data-bdd="asvd-cancel-button");
+# input teléfono: input[type=tel] (id ":r0:-input"); tras enviar aparece el
+# input del código y el botón "Confirm Code".
+SEND_CODE_RE = r'add number|send code|get code|text me|send(ing)? (the )?code'
+SEND_CODE_SELECTOR = 'button[data-bdd="asvd-submit-button"], [data-bdd="asvd-submit-button"]'
 RESEND_LINK_RE = r'resend|send (it )?again|send a new code|new code|get a new code'
 SMS_POLL_INTERVAL_S = 2      # polling SMS (réplica flujo ES ~2s)
 SMS_WAIT_TIMEOUT_S = 480     # timeout total de espera del SMS (~orden smspool 1200s)
@@ -735,6 +761,37 @@ def _dump_ui_state(page: Page, label: str):
         log(f'  · DIAG[{label}]: {json.dumps(diag, ensure_ascii=False)[:1500]}')
     except Exception as e:
         log(f'  ⚠ diag err: {str(e)[:80]}')
+
+
+_FAIL_SIGNAL_RE = r'invalid code|incorrect|try again|c[oó]digo (no v[aá]lido|incorrecto)|int[eé]ntalo|not valid'
+
+
+def _confirm_outcome(page: Page, ok_res: str, wait_s: int = 10) -> Optional[bool]:
+    """Espera hasta wait_s y clasifica el resultado de una confirmación:
+    True = señal de éxito en innerText, False = señal de fallo, None = sin
+    señal (se asume éxito por ausencia de fallo)."""
+    deadline = time.time() + wait_s
+    while time.time() < deadline:
+        try:
+            body = (page.evaluate('()=>document.body.innerText') or '')[:3000]
+        except Exception:
+            body = ''
+        low = body.lower()
+        if re.search(_FAIL_SIGNAL_RE, low):
+            return False
+        if re.search(ok_res, low):
+            return True
+        time.sleep(1)
+    return None
+
+
+def _mini_diag(page: Page, label: str, outcome):
+    """Volca 300 chars del innerText tras una confirmación (éxito o fallo)."""
+    try:
+        txt = (page.evaluate('()=>document.body.innerText') or '')[:300]
+        log(f'  · DIAG[{label}] outcome={outcome}: {txt!r}')
+    except Exception as e:
+        log(f'  ⚠ mini-diag err: {str(e)[:60]}')
 
 
 def _send_code_us(page: Page, phone_inp) -> Optional[str]:
@@ -834,7 +891,17 @@ def phone_us(page: Page, user: ra.UserRow, run: ra.RunState) -> Optional[dict]:
             continue
 
         page.wait_for_timeout(random.randint(400, 800))
-        sent = ra.js_click(page, SEND_CODE_RE, exact=False)
+        sent = None
+        # 1) selector REAL verificado: data-bdd="asvd-submit-button" ("Add Number")
+        try:
+            btn = page.locator(SEND_CODE_SELECTOR).first
+            if btn.is_visible(timeout=1000):
+                btn.click(timeout=5000)
+                sent = 'asvd-submit-button(Add Number)'
+        except Exception: pass
+        # 2) regex textos (add number | send code | …)
+        if not sent:
+            sent = ra.js_click(page, SEND_CODE_RE, exact=False)
         if sent and sent != 'navigated':
             log(f'  ✓ send code → {sent!r}')
         else:
@@ -907,9 +974,10 @@ def phone_us(page: Page, user: ra.UserRow, run: ra.RunState) -> Optional[dict]:
                 if code_inp2:
                     ok_code = _human_type_verified(code_inp2, code, 'SMS-OTP')
             page.wait_for_timeout(random.randint(400, 700))
-            # R6: confirmación estricta (no re-disparar "Send code") + fallback Enter
+            # R6: confirmación estricta (no re-disparar "Send code") + fallback Enter.
+            # "Confirm Code" es el texto REAL del botón (diag vivo).
             clicked = ra.js_click(page,
-                                  r'verify code|confirm code|verify|confirm|'
+                                  r'confirm code|verify code|confirm|verify|'
                                   r'verificar c[oó]digo|confirmar c[oó]digo|confirmar',
                                   exact=True)
             log(f'  click confirmar SMS → {clicked!r}')
@@ -918,6 +986,32 @@ def phone_us(page: Page, user: ra.UserRow, run: ra.RunState) -> Optional[dict]:
                     (code_inp2 or code_inp).press('Enter')
                     log('  ✓ fallback: Enter en input SMS')
                 except Exception: pass
+            # VERIFICACIÓN POST-CONFIRM: TM debe aceptar el código. Fallo visible
+            # → 1 reintento si el input sigue visible; persistencia → verified=False.
+            conf = _confirm_outcome(page, r'code (was )?verified|number (was )?added|'
+                                          r'phone.{0,40}verified|confirmed|thank you')
+            _mini_diag(page, 'phone_confirm', conf)
+            if conf is False:
+                log('  ⚠ TM rechazó el código — reintento 1 vez si el input sigue visible')
+                inp_r = _find_input_us(page, code_sels, timeout_ms=4000)
+                if inp_r:
+                    if _human_type_verified(inp_r, code, 'SMS-OTP (retry)'):
+                        page.wait_for_timeout(500)
+                        ra.js_click(page, r'confirm code|verify code|confirm|verify',
+                                    exact=True)
+                        conf = _confirm_outcome(page, r'code (was )?verified|number (was )?added|'
+                                                  r'phone.{0,40}verified|confirmed|thank you')
+                        _mini_diag(page, 'phone_confirm_retry', conf)
+                else:
+                    log('  ⚠ input código ya no visible tras rechazo')
+            if conf is False:
+                log('  ❌ TM rechazó el código tras reintento — phone_verified=False')
+                run.phone_attempts.append({'cycle': cycle, 'order_id': order_id,
+                                           'phone': phone_full, 'result': 'code_rejected',
+                                           'code': code})
+                run.stage_done('phone_us', {'error': 'sms_code_rejected',
+                                            'order_id': order_id, 'phone': phone_full})
+                return None
         if not ok_code:
             # R1: pegado fallido tras reintento → phone_verified=False (la orden
             # ya recibió SMS y no es cancelable; se registra y se cierra).
@@ -1065,6 +1159,27 @@ def register_one_us(row_idx: int, *, override_first=None, override_last=None,
             except Exception as e:
                 log(f'  ⚠ update final err: {e}')
 
+        # 5) FINAL VISIBLE: navegar a /member (o home), screenshot final y pausa
+        #    para que el navegador visible llegue al final (el usuario lo mira).
+        try:
+            try:
+                page.goto('https://www.ticketmaster.com/member',
+                          wait_until='domcontentloaded', timeout=20000)
+            except Exception:
+                page.goto(HOME_URL, wait_until='domcontentloaded', timeout=20000)
+            page.wait_for_timeout(5000)
+            shot_dir = os.path.join(ra.RUNS_DIR, 'screenshots')
+            os.makedirs(shot_dir, exist_ok=True)
+            shot_path = os.path.join(shot_dir, f'{run.run_id}_DONE.png')
+            page.screenshot(path=shot_path)
+            log(f'  📸 screenshot final: {shot_path}')
+        except Exception as e:
+            log(f'  ⚠ final visible err (no fatal): {str(e)[:80]}')
+        log(f'🏁 CUENTA COMPLETA email_verified={email_verified} '
+            f'phone_verified={bool(phone_info)} '
+            f'phone={(phone_info or {}).get("phone")}')
+        page.wait_for_timeout(8000)
+
         run.final = {'account_id': acc['id'] if acc else None,
                      'status': (acc or {}).get('status'),
                      'email_verified': email_verified,
@@ -1116,7 +1231,8 @@ def self_test() -> dict:
     out = {'ok': True, 'checks': {}, 'errors': []}
     for fn in ('open_profile_us', 'goto_signup_us', 'fill_signup_form_us',
                'email_otp_us', 'phone_us', 'save_account_us', 'register_one_us',
-               '_verify_email_after_phone', '_send_code_us', '_dump_ui_state'):
+               '_verify_email_after_phone', '_send_code_us', '_dump_ui_state',
+               '_confirm_outcome', '_mini_diag'):
         present = fn in globals() and callable(globals()[fn])
         out['checks'][f'fn:{fn}'] = present
         if not present:
