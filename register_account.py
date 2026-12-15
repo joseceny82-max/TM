@@ -239,6 +239,9 @@ def paste_otp_robust(page: Page, inp, code: str, label: str = 'OTP') -> bool:
     Asegura que TM realmente recibe el value antes de avanzar.
 
     Estrategias en orden:
+    0. OTP multi-caja: si hay N>=len(code) inputs numéricos/one-time-code,
+       tipear un carácter por caja con delay aleatorio y verificar la
+       concatenación (inputs OTP de 6 cajas — auth.ticketmaster.com US)
     1. inp.fill(code)            — atómico, dispara React events
     2. inp.press_sequentially()  — emula teclado real
     3. char-by-char con type()   — fallback final
@@ -255,6 +258,26 @@ def paste_otp_robust(page: Page, inp, code: str, label: str = 'OTP') -> bool:
         except Exception: return False
         # Match estricto o fuzzy (TM puede formatear con espacios entre dígitos)
         return v == code or ''.join(c for c in v if c.isdigit()) == code
+
+    # Estrategia 0: inputs OTP multi-caja (un dígito por caja)
+    try:
+        boxes = page.locator('input[inputmode="numeric"], input[autocomplete="one-time-code"]')
+        if boxes.first.is_visible(timeout=800):
+            n = boxes.count()
+            if n > 1 and n >= len(code):
+                for i, ch in enumerate(code):
+                    box = boxes.nth(i)
+                    box.click()
+                    box.type(ch, delay=random.randint(30, 80))
+                page.wait_for_timeout(250)
+                concat = ''.join((boxes.nth(i).input_value() or '') for i in range(n))
+                digits = ''.join(c for c in concat if c.isdigit())
+                if digits == code or code in digits:
+                    log(f'  ✓ {label} pegado vía multi-box ({n} cajas) — "{concat.strip()}"')
+                    return True
+                log(f'  ⚠ {label} multi-box no quedó ("{concat.strip()}") — siguiendo estrategias clásicas')
+    except Exception:
+        pass
 
     # Estrategia 1: fill() atómico
     try:

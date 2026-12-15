@@ -42,8 +42,6 @@ log = ra.log
 SITE = 'us'
 HOME_URL = 'https://www.ticketmaster.com/'
 ACCOUNTS_COUNTRY = 'US'
-SMS_TIMEOUT_S = 900        # timeout de espera del SMS (la orden vive según provider)
-PHONE_CYCLES = 3           # ciclos de número (compra → espera → descarte) antes de abortar
 EMAIL_OTP_TIMEOUT_S = 600  # máx. espera del OTP de email
 EMAIL_OTP_RESEND_EVERY_S = 90
 
@@ -539,19 +537,47 @@ def email_otp_us(page: Page, user: ra.UserRow, run: ra.RunState) -> bool:
         otp = _poll_imap_us(user, sent_at, time.time() + 20, seen, diag)
         if otp:
             log(f'  ✓ OTP email: {otp}')
-            # Pintar el OTP en la página (los inputs OTP de TM suelen ser 6 boxes o 1 input)
-            # TODO(US-SELECTOR): estructura OTP hipotética
-            otp_inp = _find_input_us(page, [
+            otp_sels = [
                 'input[inputmode="numeric"]', 'input[aria-label*="code" i]',
                 'input[name*="code" i]', 'input#code',
                 'input[autocomplete="one-time-code"]',
-            ], timeout_ms=4000)
+            ]
+            otp_inp = _find_input_us(page, otp_sels, timeout_ms=4000)
+            if not otp_inp:
+                log('  ⚠ input OTP no visible aún — esperando 10s y re-localizando…')
+                page.wait_for_timeout(10000)
+                otp_inp = _find_input_us(page, otp_sels, timeout_ms=4000)
             ok = False
+            otp_inp2 = None
             if otp_inp:
                 ok = ra.paste_otp_robust(page, otp_inp, otp, label='email-OTP')
+                if not ok:
+                    # R1: reintento 1 vez con input re-localizado tras 2s
+                    log('  ↻ reintento pegado OTP email con input re-localizado (2s)…')
+                    page.wait_for_timeout(2000)
+                    otp_inp2 = _find_input_us(page, otp_sels, timeout_ms=4000)
+                    if otp_inp2:
+                        ok = ra.paste_otp_robust(page, otp_inp2, otp, label='email-OTP')
                 page.wait_for_timeout(500)
-                ra.js_click(page, r'verify|confirm|submit|next|continuar', exact=False)
-            run.stage_done('email_otp_us', {'otp': otp, 'pasted': ok, 'diag': diag[-10:]})
+                # R6: confirmación estricta + fallback Enter
+                clicked = ra.js_click(page,
+                                      r'verify code|verify my email|verify|confirm',
+                                      exact=True)
+                log(f'  click confirmar email-OTP → {clicked!r}')
+                if not clicked:
+                    try:
+                        (otp_inp2 or otp_inp).press('Enter')
+                        log('  ✓ fallback: Enter en input email-OTP')
+                    except Exception: pass
+            if not ok:
+                # R1: OTP recibido pero NO pegado → NO verificación a ciega
+                log('  ❌ OTP email recibido pero no quedó pegado tras reintento — '
+                    'verificación NO contada')
+                run.stage_done('email_otp_us', {'otp': otp, 'pasted': False,
+                                                'diag': diag[-10:]})
+                return False
+            run.stage_done('email_otp_us', {'otp': otp, 'pasted': True,
+                                            'diag': diag[-10:]})
             return True
         if time.time() - last_resend > EMAIL_OTP_RESEND_EVERY_S:
             ra.js_click(page, r'resend|send.*(new )?code|reenviar', exact=False)
@@ -564,10 +590,27 @@ def email_otp_us(page: Page, user: ra.UserRow, run: ra.RunState) -> bool:
 
 # ─────────────────── teléfono US + SMS ───────────────────
 def _extract_code_from_sms(sms_list) -> Optional[str]:
+    """Extrae el código SMS con los patrones de contexto del flujo ES
+    (ra._extract_tm_code): 'código/code/verification … 123456', etc., con
+    fallback al primer \\d{4,8} si no hay contexto."""
+    def _one(txt: str) -> Optional[str]:
+        t = (txt or '').lower()
+        if not t: return None
+        for pat in (
+            r'(?:c[oó]digo|code|verification|verificaci[oó]n)[\s\S]{0,30}?(\d{4,8})',
+            r'(\d{4,8})[\s\S]{0,30}?(?:ticketmaster|tu c[oó]digo|tm)',
+            r'\bticketmaster\b[\s\S]{0,30}?(\d{4,8})',
+        ):
+            m = re.search(pat, t)
+            if m and 4 <= len(m.group(1)) <= 8:
+                return m.group(1)
+        nums = [n for n in re.findall(r'\b(\d{4,8})\b', t) if 4 <= len(n) <= 8]
+        return nums[0] if nums else None
+
     for s in (sms_list or []):
-        txt = s if isinstance(s, str) else str(s.get('text') or s.get('msg') or s)
-        g = re.search(r'\b(\d{4,8})\b', txt)
-        if g: return g.group(1)
+        txt = s if isinstance(s, str) else str(s.get('text') or s.get('msg') or s.get('code') or s)
+        c = _one(txt)
+        if c: return c
     return None
 
 
@@ -581,28 +624,79 @@ def _find_phone_input_us(page: Page, timeout_ms: int = 6000):
     return _find_input_us(page, _PHONE_INPUT_SELECTORS, timeout_ms=timeout_ms)
 
 
+# ─────────────────── Add My Phone (post verificación email) ───────────────────
+# Pantalla "ALMOST THERE / VERIFY YOUR ACCOUNT" con botones "Verify My Email",
+# "Add My Phone", "Cancel" (verificados por diag post-Next). La compra del número
+# se hace SOLO tras localizar el campo de teléfono visible — nunca antes.
+ADD_MY_PHONE_RE = r'add my phone|add phone|add a phone|añadir tel[eé]fono'
+SEND_CODE_RE = r'send code|get code|text me|send(ing)? (the )?code'
+RESEND_LINK_RE = r'resend|send (it )?again|send a new code|new code|get a new code'
+SMS_POLL_INTERVAL_S = 2      # polling SMS (réplica flujo ES ~2s)
+SMS_WAIT_TIMEOUT_S = 480     # timeout total de espera del SMS (~orden smspool 1200s)
+SMS_RESEND_AT_S = 240        # tras 4 min sin SMS, 1 reenvío permitido si hay enlace
+MAX_PHONE_NUMBERS = 2        # tras 2 números sin SMS: phone_verified=False y cerrar
+
+
+def _human_type_verified(inp, text: str, label: str = '') -> bool:
+    """Tipeo HUMANO carácter a carácter con verificación de input_value.
+    NUNCA fill() JS (norma explícita del flujo US). Reintenta 1 vez."""
+    text = str(text)
+    for attempt in (1, 2):
+        try:
+            inp.click()
+            for _ in range(len(inp.input_value() or '') + 3):
+                inp.press('Backspace')
+            ra.human_type(inp, text)
+            got = (inp.input_value() or '').strip()
+            if got == text:
+                log(f'  ✓ {label} tipeado y verificado (value="{got}")')
+                return True
+            log(f'  ⚠ {label} value="{got}" != "{text}" (intento {attempt})')
+        except Exception as e:
+            log(f'  ⚠ {label} type err: {str(e)[:80]}')
+    return False
+
+
 def phone_us(page: Page, user: ra.UserRow, run: ra.RunState) -> Optional[dict]:
-    """Añade y verifica teléfono US SOLO si TM.com muestra un campo de teléfono.
-    El alta en TM.com no requiere teléfono: si no hay campo visible, NO se compra
-    ningún número (lección run 15-dic: se compró un número que nunca se envió a TM).
-    Devuelve phone_info o None (None = 'no requerido', no es fallo)."""
-    phone_inp = _find_phone_input_us(page, timeout_ms=10000)
+    """PASO nuevo tras verificación del email: pantalla 'ALMOST THERE / VERIFY
+    YOUR ACCOUNT' → 'Add My Phone' → compra número US → tipeo humano → Send Code
+    → poll SMS (~2s, 1 reenvío, 480s) → tipeo humano código → Verify.
+    Reglas: compra SOLO con campo visible; máx 2 números; fracaso → None
+    (phone_verified=False; la cuenta email-verificada sigue siendo válida)."""
+    clicked = ra.js_click(page, ADD_MY_PHONE_RE, exact=False)
+    if clicked == 'navigated':
+        page.wait_for_timeout(2000)
+        clicked = ra.js_click(page, ADD_MY_PHONE_RE, exact=False)
+    if not clicked:
+        log('  · pantalla sin botón "Add My Phone" — flujo distinto; no se compra '
+            'número (phone_verified=False)')
+        run.stage_done('phone_us', {'skipped': 'no_add_my_phone_button'})
+        return None
+    log(f'  ✓ click Add My Phone → {clicked!r}')
+    page.wait_for_timeout(random.randint(900, 1600))
+
+    # Localizar campo ANTES de comprar (norma: no quemar órdenes)
+    phone_inp = _find_phone_input_us(page, timeout_ms=15000)
     if not phone_inp:
-        log('  · TM.com no muestra campo de teléfono — NO se compra número '
-            '(el alta no lo requiere). Siguiente paso: verificar email en otro momento.')
+        log('  ⚠ se pulsó Add My Phone pero no apareció campo de teléfono visible '
+            'en 15s — no se compra número')
         run.stage_done('phone_us', {'skipped': 'no_phone_field'})
         return None
-    log('  ✓ campo teléfono visible — se procede a comprar número US')
+    log('  ✓ campo teléfono visible — se procede a la compra del número US')
 
-    last_err = None
-    for cycle in range(1, PHONE_CYCLES + 1):
-        log(f'── phone cycle {cycle}/{PHONE_CYCLES} ──')
-        order = sms_receiver.buy_number(country='us', product='ticketmaster')
-        if not order.get('ok'):
-            last_err = f"buy fail: {order.get('error')}"
-            log(f'  ❌ {last_err} — reintento en 10s')
-            time.sleep(10); continue
-        phone_full = order['phone']            # p.ej. '+14155551234' o '4155551234'
+    for cycle in range(1, MAX_PHONE_NUMBERS + 1):
+        log(f'── phone cycle {cycle}/{MAX_PHONE_NUMBERS} ──')
+        order = None
+        for attempt in range(3):
+            order = sms_receiver.buy_number(country='us', product='ticketmaster')
+            if order.get('ok'):
+                break
+            log(f'  ❌ buy fail ({order.get("error")}) — reintento {attempt + 2}/3 en 10s')
+            time.sleep(10)
+        if not order or not order.get('ok'):
+            run.stage_done('phone_us', {'error': f"buy fail: {(order or {}).get('error')}"})
+            return None
+        phone_full = order['phone']
         provider = order.get('provider')
         order_id = order['order_id']
         digits = re.sub(r'\D', '', phone_full)
@@ -610,25 +704,48 @@ def phone_us(page: Page, user: ra.UserRow, run: ra.RunState) -> Optional[dict]:
             digits = digits[1:]                # 10 dígitos US
         log(f'  ✓ número US {phone_full} (provider={provider}, order={order_id})')
 
-        ra.human_type(phone_inp, digits)
-        page.wait_for_timeout(random.randint(400, 800))
-        ra.js_click(page, r'send code|text me|verify|continuar|continue|next|send',
-                    exact=False)
+        if not _human_type_verified(phone_inp, digits, 'teléfono'):
+            log('  ❌ no se pudo tipear el teléfono verificado — cancelar y siguiente ciclo')
+            try: sms_receiver.cancel_order(order_id, provider)
+            except Exception as e: log(f'  ⚠ cancel err: {e}')
+            run.phone_attempts.append({'cycle': cycle, 'order_id': order_id,
+                                       'phone': phone_full, 'result': 'type_fail'})
+            continue
 
-        # Espera del SMS con re-check de campo
-        deadline = time.time() + SMS_TIMEOUT_S
+        page.wait_for_timeout(random.randint(400, 800))
+        sent = ra.js_click(page, SEND_CODE_RE, exact=False)
+        log(f'  send code → {sent!r}')
+
+        # Espera del SMS: polling ~2s, 1 reenvío a los 240s, timeout 480s
+        deadline = time.time() + SMS_WAIT_TIMEOUT_S
+        start = time.time()
         code = None
+        resent = False
         while time.time() < deadline:
             res = sms_receiver.check_sms(order_id, provider)
             code = _extract_code_from_sms(res.get('sms') or res.get('codes'))
             if code:
                 break
-            if not phone_inp or not phone_inp.is_visible(timeout=200):
-                phone_inp = _find_phone_input_us(page, timeout_ms=1000)
-            time.sleep(4)
+            if not resent and time.time() - start > SMS_RESEND_AT_S:
+                r = ra.js_click(page, RESEND_LINK_RE, exact=False)
+                if r:
+                    resent = True
+                    log(f'  ↻ reenvío de código solicitado → {r!r}')
+            time.sleep(SMS_POLL_INTERVAL_S)
 
         if not code:
-            log(f'  ⏱ sin SMS en {SMS_TIMEOUT_S}s — cancelar orden y siguiente ciclo')
+            # ÚLTIMO check pre-cancel (copia del flujo ES): el SMS puede llegar en
+            # el instante del timeout y cancelar encima lo mataría.
+            try:
+                chk = sms_receiver.check_sms(order_id, provider)
+                code = _extract_code_from_sms(chk.get('sms') or chk.get('codes'))
+                if code:
+                    log(f'  📱 SMS={code} capturado en último check pre-cancel')
+            except Exception as e:
+                log(f'  ⚠ último check pre-cancel err (no fatal): {e}')
+        if not code:
+            log(f'  ⏱ sin SMS en {SMS_WAIT_TIMEOUT_S}s — cancelar orden '
+                f'{"(y último ciclo)" if cycle == MAX_PHONE_NUMBERS else "y siguiente número"}')
             try: sms_receiver.cancel_order(order_id, provider)
             except Exception as e: log(f'  ⚠ cancel err: {e}')
             run.phone_attempts.append({'cycle': cycle, 'order_id': order_id,
@@ -636,19 +753,53 @@ def phone_us(page: Page, user: ra.UserRow, run: ra.RunState) -> Optional[dict]:
             continue
 
         log(f'  ✓ SMS recibido: {code}')
-        code_inp = _find_input_us(page, [
+        code_sels = [
             'input[inputmode="numeric"]', 'input[aria-label*="code" i]',
             'input[name*="code" i]', 'input#code',
             'input[autocomplete="one-time-code"]',
-        ], timeout_ms=6000)
-        ok = False
+        ]
+        code_inp = _find_input_us(page, code_sels, timeout_ms=6000)
+        if not code_inp:
+            # R5: el input puede renderizarse tarde — esperar 10s y re-localizar 1 vez
+            log('  ⚠ input código no visible aún — esperando 10s y re-localizando…')
+            page.wait_for_timeout(10000)
+            code_inp = _find_input_us(page, code_sels, timeout_ms=6000)
+        ok_code = False
+        code_inp2 = None
         if code_inp:
-            ok = ra.paste_otp_robust(page, code_inp, code, label='SMS-OTP')
-            page.wait_for_timeout(500)
-            ra.js_click(page, r'verify|confirm|submit|next|continuar', exact=False)
+            ok_code = _human_type_verified(code_inp, code, 'SMS-OTP')
+            if not ok_code:
+                # R1: reintento 1 vez con input re-localizado tras 2s
+                log('  ↻ reintento de pegado del código con input re-localizado (2s)…')
+                page.wait_for_timeout(2000)
+                code_inp2 = _find_input_us(page, code_sels, timeout_ms=4000)
+                if code_inp2:
+                    ok_code = _human_type_verified(code_inp2, code, 'SMS-OTP')
+            page.wait_for_timeout(random.randint(400, 700))
+            # R6: confirmación estricta (no re-disparar "Send code") + fallback Enter
+            clicked = ra.js_click(page,
+                                  r'verify code|confirm code|verify|confirm|'
+                                  r'verificar c[oó]digo|confirmar c[oó]digo|confirmar',
+                                  exact=True)
+            log(f'  click confirmar SMS → {clicked!r}')
+            if not clicked:
+                try:
+                    (code_inp2 or code_inp).press('Enter')
+                    log('  ✓ fallback: Enter en input SMS')
+                except Exception: pass
+        if not ok_code:
+            # R1: pegado fallido tras reintento → phone_verified=False (la orden
+            # ya recibió SMS y no es cancelable; se registra y se cierra).
+            log('  ❌ código SMS no quedó tipeado tras reintento — phone_verified=False')
+            run.phone_attempts.append({'cycle': cycle, 'order_id': order_id,
+                                       'phone': phone_full, 'result': 'paste_fail',
+                                       'code': code})
+            run.stage_done('phone_us', {'error': 'sms_paste_failed', 'order_id': order_id,
+                                        'phone': phone_full, 'code': code})
+            return None
         phone_info = {
             'phone': phone_full, 'phone_digits': digits, 'provider': provider,
-            'order_id': order_id, 'sms_code': code,
+            'order_id': order_id, 'sms_code': code, 'phone_verified': True,
             'verified_at': datetime.now(timezone.utc).isoformat(),
         }
         run.phone_attempts.append({'cycle': cycle, 'order_id': order_id,
@@ -656,7 +807,9 @@ def phone_us(page: Page, user: ra.UserRow, run: ra.RunState) -> Optional[dict]:
         run.stage_done('phone_us', phone_info)
         return phone_info
 
-    run.stage_done('phone_us', {'error': last_err})
+    log('  ⏱ 2 números sin SMS — se abandona el teléfono (phone_verified=False; '
+        'la cuenta email-verificada es válida)')
+    run.stage_done('phone_us', {'error': 'sms_timeout_both_numbers'})
     return None
 
 
@@ -693,6 +846,7 @@ def save_account_us(user: ra.UserRow, phone_info: Optional[dict], run: ra.RunSta
                   f'{datetime.now().strftime("%Y-%m-%d %H:%M")} en perfil {run.profile}.'),
         'status': status,
         'site': SITE,
+        'phone_verified': False,
         'purchase_ready': bool(phone_info),
         'registration_completed_at': datetime.now(timezone.utc).isoformat(),
         'source': f'plantilla_tm.csv row {user.n}',
@@ -754,27 +908,33 @@ def register_one_us(row_idx: int, *, override_first=None, override_last=None,
             except Exception as e:
                 log(f'  ⚠ update status err: {e}')
 
-        # 3) Teléfono: SOLO si TM.com muestra campo de teléfono (sin campo, no se compra)
+        # 3) Add My Phone (pantalla ALMOST THERE): compra SOLO con campo visible;
+        #    éxito → phone fields + phone_verified=True; fracaso → phone_verified=False
+        #    (status NO se toca: sigue 'success' para no romper el orquestador).
         phone_info = phone_us(page, user, run)
-        if phone_info and acc:
+        if acc:
             try:
-                am.account_manager.update_account(acc['id'], {
-                    'phone_prefix': '+1',
-                    'phone': phone_info['phone_digits'],
-                    'phone_full': phone_info['phone'],
-                    'phone_provider': phone_info['provider'],
-                    'phone_order_id': phone_info['order_id'],
-                    'phone_sms_code': phone_info['sms_code'],
-                    'phone_verified_at': phone_info['verified_at'],
-                    'purchase_ready': True,
-                })
-                log('  ✓ teléfono asociado a la cuenta')
+                patch = {'phone_verified': bool(phone_info)}
+                if phone_info:
+                    patch.update({
+                        'phone_prefix': '+1',
+                        'phone': phone_info['phone_digits'],
+                        'phone_full': phone_info['phone'],
+                        'phone_provider': phone_info['provider'],
+                        'phone_order_id': phone_info['order_id'],
+                        'phone_sms_code': phone_info['sms_code'],
+                        'phone_verified_at': phone_info['verified_at'],
+                        'purchase_ready': True,
+                    })
+                am.account_manager.update_account(acc['id'], patch)
+                log(f"  ✓ cuenta actualizada: phone_verified={bool(phone_info)}")
             except Exception as e:
                 log(f'  ⚠ update phone err: {e}')
 
         run.final = {'account_id': acc['id'] if acc else None,
                      'status': (acc or {}).get('status'),
                      'email_verified': email_verified,
+                     'phone_verified': bool(phone_info),
                      'phone': (phone_info or {}).get('phone')}
         run.success = True
     except Exception as e:
