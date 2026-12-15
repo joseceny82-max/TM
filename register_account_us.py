@@ -951,11 +951,20 @@ def phone_us(page: Page, user: ra.UserRow, run: ra.RunState) -> Optional[dict]:
     page.wait_for_timeout(random.randint(900, 1600))
     _accept_consent_us(page)   # el banner Ketch puede aparecer también aquí
 
-    # Localizar campo ANTES de comprar (norma: no quemar órdenes)
+    # Localizar campo ANTES de comprar (norma: no quemar órdenes).
+    # Si no aparece en 15s: re-click "Add My Phone" 1 vez (el primer click puede
+    # perderse por el banner de consent/overlay) y esperar otros 10s.
     phone_inp = _find_phone_input_us(page, timeout_ms=15000)
     if not phone_inp:
-        log('  ⚠ se pulsó Add My Phone pero no apareció campo de teléfono visible '
-            'en 15s — no se compra número')
+        log('  ⚠ campo teléfono no visible en 15s — re-click "Add My Phone" (1 vez)')
+        _accept_consent_us(page)
+        re_clicked = ra.js_click(page, ADD_MY_PHONE_RE, exact=False)
+        log(f'  · re-click Add My Phone → {re_clicked!r}')
+        page.wait_for_timeout(random.randint(800, 1500))
+        phone_inp = _find_phone_input_us(page, timeout_ms=10000)
+    if not phone_inp:
+        log('  ⚠ no apareció campo de teléfono tras re-click — no se compra número')
+        _dump_ui_state(page, 'no_phone_field')
         run.stage_done('phone_us', {'skipped': 'no_phone_field'})
         return None
     log('  ✓ campo teléfono visible — se procede a la compra del número US')
