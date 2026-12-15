@@ -1500,17 +1500,11 @@ def register_one_us(row_idx: int, *, override_first=None, override_last=None,
             _mini_diag(page, 'member_state', f'member_accessible={member_accessible}')
         except Exception as e:
             log(f'  ⚠ member state read err (no fatal): {str(e)[:60]}')
-        # 6) MÉTODO DE PAGO: dejar la cuenta operativa para comprar. Defensivo:
-        #    cualquier fallo NO rompe el registro (la cuenta verificada es válida).
+        # 6) MÉTODO DE PAGO: DESHABILITADO por orden expresa del usuario
+        #    ("no quiero guardar tarjeta", 15-dic). La tarjeta se introduce en
+        #    el checkout de cada compra. La función payment_setup_us se conserva
+        #    en el módulo por si se reactiva, pero NO se invoca.
         payment_res = None
-        try:
-            payment_res = payment_setup_us(page, user, run)
-        except Exception as e:
-            log(f'  ⚠ payment_setup err (no fatal): {str(e)[:100]}')
-            try:
-                _payment_screenshot(run, page)
-            except Exception:
-                pass
         if acc:
             try:
                 patch = {'member_accessible': member_accessible}
