@@ -419,6 +419,53 @@ def _detect_signup_success(page: Page, wait_s: int = 8) -> bool:
     return True
 
 
+# ─────────────────── verificación email tras el teléfono ───────────────────
+def _verify_email_after_phone(page: Page, user: ra.UserRow, run: ra.RunState) -> bool:
+    """Estrategia robusta (la pantalla ALMOST THERE puede haber desaparecido tras
+    añadir el teléfono — TM a veces redirige a /member con la cuenta ya usable):
+      (a) si "Verify My Email" sigue visible → click + email_otp_us.
+      (b) si no, ir a /member y a la home buscando banners "Verify/Confirm your email".
+      (c) si tampoco → email pendiente: devuelve False (la cuenta con teléfono
+          verificado ya es válida; email_verified=False queda registrado)."""
+    # (a) botón aún visible en la pantalla actual
+    clicked = ra.js_click(page, r'verify my email', exact=False)
+    if clicked and clicked != 'navigated':
+        log(f'  ✓ "Verify My Email" visible post-teléfono → {clicked!r}')
+        return email_otp_us(page, user, run)
+    page.wait_for_timeout(1500)
+
+    # (b) navegar a /member y home buscando prompts de verificación
+    for url, label in (('https://www.ticketmaster.com/member', '/member'),
+                       (HOME_URL, 'home')):
+        try:
+            if url not in (page.url or ''):
+                page.goto(url, wait_until='domcontentloaded', timeout=20000)
+                page.wait_for_timeout(random.randint(1500, 2500))
+        except Exception as e:
+            log(f'  ⚠ goto {label} err (no fatal): {str(e)[:80]}')
+            continue
+        try:
+            found = page.evaluate(r"""() => {
+              const els = Array.from(document.querySelectorAll('button,a,[role=button]'));
+              const el = els.find(e => /verify (my|your) email|confirm (my|your) email/i.test((e.innerText||'').trim()) && !e.disabled);
+              if (!el) return null;
+              el.scrollIntoView({block:'center'}); el.click();
+              return (el.innerText || '').trim().slice(0, 50);
+            }""")
+        except Exception:
+            found = None
+        if found:
+            log(f'  ✓ prompt verificación email en {label} → {found!r}')
+            page.wait_for_timeout(1500)
+            return email_otp_us(page, user, run)
+        log(f'  · sin prompt de verificación email en {label}')
+
+    # (c) email pendiente
+    log('  ⚠ verificación email no localizable — queda pendiente (email_verified=False)')
+    run.stage_done('email_verify_after_phone', {'result': 'pending_not_found'})
+    return False
+
+
 # ─────────────────── email OTP ───────────────────
 # Diagnóstico 15-dic (run_us_20261215_152306_u3): el OTP de TM.com NO usaba un
 # remitente distinto — iCloud reescribe los from a no-reply_at_info_ticketmaster_*,
@@ -624,10 +671,12 @@ def _find_phone_input_us(page: Page, timeout_ms: int = 6000):
     return _find_input_us(page, _PHONE_INPUT_SELECTORS, timeout_ms=timeout_ms)
 
 
-# ─────────────────── Add My Phone (post verificación email) ───────────────────
+# ─────────────────── Add My Phone (pantalla ALMOST THERE) ───────────────────
 # Pantalla "ALMOST THERE / VERIFY YOUR ACCOUNT" con botones "Verify My Email",
-# "Add My Phone", "Cancel" (verificados por diag post-Next). La compra del número
-# se hace SOLO tras localizar el campo de teléfono visible — nunca antes.
+# "Add My Phone", "Cancel" (coexisten). Se ejecuta ANTES de la verificación de
+# email: si el email se verifica primero, la pantalla desaparece (redirect a
+# /member) y este paso se queda sin botón. La compra del número se hace SOLO
+# tras localizar el campo de teléfono visible — nunca antes.
 ADD_MY_PHONE_RE = r'add my phone|add phone|add a phone|añadir tel[eé]fono'
 SEND_CODE_RE = r'send code|get code|text me|send(ing)? (the )?code'
 RESEND_LINK_RE = r'resend|send (it )?again|send a new code|new code|get a new code'
@@ -658,11 +707,12 @@ def _human_type_verified(inp, text: str, label: str = '') -> bool:
 
 
 def phone_us(page: Page, user: ra.UserRow, run: ra.RunState) -> Optional[dict]:
-    """PASO nuevo tras verificación del email: pantalla 'ALMOST THERE / VERIFY
-    YOUR ACCOUNT' → 'Add My Phone' → compra número US → tipeo humano → Send Code
-    → poll SMS (~2s, 1 reenvío, 480s) → tipeo humano código → Verify.
+    """PASO sobre la pantalla 'ALMOST THERE / VERIFY YOUR ACCOUNT' (recibe el page
+    en el momento del click "Add My Phone" y opera sobre lo que venga después):
+    compra número US → tipeo humano → Send Code → poll SMS (~2s, 1 reenvío, 480s)
+    → tipeo humano código → Verify.
     Reglas: compra SOLO con campo visible; máx 2 números; fracaso → None
-    (phone_verified=False; la cuenta email-verificada sigue siendo válida)."""
+    (phone_verified=False; la cuenta sigue siendo válida)."""
     clicked = ra.js_click(page, ADD_MY_PHONE_RE, exact=False)
     if clicked == 'navigated':
         page.wait_for_timeout(2000)
@@ -898,23 +948,24 @@ def register_one_us(row_idx: int, *, override_first=None, override_last=None,
             log(f'  ⚠ save_artifacts err (no fatal): {e}')
         acc = save_account_us(user, None, run, artifacts, status='created_unverified')
 
-        # 2) Verificación email OTP (agnóstica a dominio). Si verifica → success.
-        email_verified = email_otp_us(page, user, run)
-        if email_verified and acc:
-            try:
-                am.account_manager.update_account(acc['id'], {'status': 'success'})
-                acc['status'] = 'success'
-                log('  ✓ status → success (email verificado)')
-            except Exception as e:
-                log(f'  ⚠ update status err: {e}')
-
-        # 3) Add My Phone (pantalla ALMOST THERE): compra SOLO con campo visible;
-        #    éxito → phone fields + phone_verified=True; fracaso → phone_verified=False
-        #    (status NO se toca: sigue 'success' para no romper el orquestador).
+        # 2) PANTALLA "ALMOST THERE / VERIFY YOUR ACCOUNT": los botones
+        #    "Verify My Email" y "Add My Phone" COEXISTEN. Si verificamos el email
+        #    PRIMERO, la pantalla desaparece (redirect a /member) y el paso de
+        #    teléfono se queda sin botón. Por eso el orden es: PRIMERO teléfono,
+        #    DESPUÉS email.
         phone_info = phone_us(page, user, run)
+
+        # 3) Verificación email TRAS el teléfono: (a) botón "Verify My Email" si
+        #    sigue visible; (b) si no, home/member buscando prompts de verificación;
+        #    (c) si tampoco, email pendiente (email_verified=False; la cuenta con
+        #    teléfono verificado ya es válida para compras).
+        email_verified = _verify_email_after_phone(page, user, run)
+
+        # 4) Guardado final: status success (para el orquestador) + campos reales.
         if acc:
             try:
-                patch = {'phone_verified': bool(phone_info)}
+                patch = {'status': 'success', 'email_verified': bool(email_verified),
+                         'phone_verified': bool(phone_info)}
                 if phone_info:
                     patch.update({
                         'phone_prefix': '+1',
@@ -927,9 +978,11 @@ def register_one_us(row_idx: int, *, override_first=None, override_last=None,
                         'purchase_ready': True,
                     })
                 am.account_manager.update_account(acc['id'], patch)
-                log(f"  ✓ cuenta actualizada: phone_verified={bool(phone_info)}")
+                acc['status'] = 'success'
+                log(f"  ✓ cuenta final: status=success email_verified={email_verified} "
+                    f"phone_verified={bool(phone_info)}")
             except Exception as e:
-                log(f'  ⚠ update phone err: {e}')
+                log(f'  ⚠ update final err: {e}')
 
         run.final = {'account_id': acc['id'] if acc else None,
                      'status': (acc or {}).get('status'),
@@ -981,7 +1034,8 @@ def main():
 def self_test() -> dict:
     out = {'ok': True, 'checks': {}, 'errors': []}
     for fn in ('open_profile_us', 'goto_signup_us', 'fill_signup_form_us',
-               'email_otp_us', 'phone_us', 'save_account_us', 'register_one_us'):
+               'email_otp_us', 'phone_us', 'save_account_us', 'register_one_us',
+               '_verify_email_after_phone'):
         present = fn in globals() and callable(globals()[fn])
         out['checks'][f'fn:{fn}'] = present
         if not present:
