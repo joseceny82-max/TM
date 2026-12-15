@@ -466,6 +466,28 @@ def _verify_email_after_phone(page: Page, user: ra.UserRow, run: ra.RunState) ->
     return False
 
 
+_CONTINUE_FINAL_RE = r'continue|done|finish|start shopping|continue to my account'
+
+
+def _continue_after_verified(page: Page, run: ra.RunState) -> Optional[str]:
+    """PASO FINAL del interstitial: cuando ambos factores están verificados (o
+    tras el último factor verificado), TM muestra un botón de continuación
+    ('Continue|Done|Finish|Start Shopping|Continue to My Account'). Clickarlo y
+    esperar hasta 15s la redirección fuera de auth.ticketmaster.com."""
+    clicked = ra.js_click(page, _CONTINUE_FINAL_RE, exact=False)
+    if not clicked or clicked == 'navigated':
+        return None
+    log(f'  ✓ click final "{clicked}" — esperando redirect fuera de auth…')
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        if 'auth.ticketmaster.com' not in (page.url or ''):
+            break
+        page.wait_for_timeout(500)
+    log(f'  · url tras Continue: {page.url}')
+    run.stage_done('continue_final', {'clicked': clicked, 'url': page.url})
+    return clicked
+
+
 # ─────────────────── email OTP ───────────────────
 # Diagnóstico 15-dic (run_us_20261215_152306_u3): el OTP de TM.com NO usaba un
 # remitente distinto — iCloud reescribe los from a no-reply_at_info_ticketmaster_*,
@@ -623,17 +645,17 @@ def email_otp_us(page: Page, user: ra.UserRow, run: ra.RunState) -> bool:
                 run.stage_done('email_otp_us', {'otp': otp, 'pasted': False,
                                                 'diag': diag[-10:]})
                 return False
-            # VERIFICACIÓN AUTORITATIVA: espera 20s (asíncrono) + screenshot +
-            # reload + check REQUIRED. Si persiste: 1 reintento del factor completo.
-            verified = _wait_async_verify(page, run, 'email')
+            # VERIFICACIÓN PRIMARIA (sin reload): 8s + innerText — 'email verified'
+            # = éxito; invalid/incorrect/try again = fallo; sin señal → reload-check.
+            verified = _verify_factor_primary(page, run, 'email')
             if verified is False:
-                log('  ⚠ email sigue REQUIRED tras verify+20s — reintento 1 vez')
+                log('  ⚠ email no verificado tras verify (señal de fallo) — reintento 1 vez')
                 inp_r = _find_input_us(page, otp_sels, timeout_ms=6000)
                 if inp_r and ra.paste_otp_robust(page, inp_r, otp, label='email-OTP(retry)'):
                     page.wait_for_timeout(500)
                     ra.js_click(page, r'verify code|verify my email|verify|confirm',
                                 exact=True)
-                    verified = _wait_async_verify(page, run, 'email')
+                    verified = _verify_factor_primary(page, run, 'email')
                 else:
                     log('  ⚠ input OTP email no disponible para el reintento')
             if verified is False:
@@ -760,29 +782,50 @@ def _dump_ui_state(page: Page, label: str):
         log(f'  ⚠ diag err: {str(e)[:80]}')
 
 
-def _wait_async_verify(page: Page, run: ra.RunState, kind: str) -> Optional[bool]:
-    """Tras Confirm Code / Verify My Email la verificación puede completarse de
-    forma ASÍNCRONA en el backend (evidencia 15-dic: la UI vuelve a ALMOST THERE
-    sin error pero REQUIRED sigue justo tras el confirm). Espera 20s con
-    screenshot intermedia, luego reload + check REQUIRED (criterio autoritativo)."""
+_OK_FACTOR_RE = {
+    'phone': r'phone.{0,25}verified|verified.{0,25}phone|number.{0,25}verified',
+    'email': r'email.{0,25}verified|verified.{0,25}email',
+}
+_FAIL_TEXT_RE = r'invalid|incorrect|try again|c[oó]digo (no v[aá]lido|incorrecto)'
+
+
+def _verify_factor_primary(page: Page, run: ra.RunState, kind: str) -> Optional[bool]:
+    """Criterio PRIMARIO tras Confirm Code / Verify My Email (evidencia 15-dic:
+    'Phone Verified' con check aparece SIN recargar; el reload del interstitial
+    mostraba REQUIRED stale e interrumpía el flujo): espera 8s, lee innerText
+    SIN recargar: éxito = texto '…verified' del factor; fallo = invalid/incorrect/
+    try again. Solo si NO hay señal en ningún sentido → UN reload-check fallback."""
+    page.wait_for_timeout(8000)
     try:
-        page.wait_for_timeout(20000)
         shot_dir = os.path.join(ra.RUNS_DIR, 'screenshots')
         os.makedirs(shot_dir, exist_ok=True)
         shot_path = os.path.join(shot_dir, f'{run.run_id}_{kind}_wait.png')
         page.screenshot(path=shot_path)
-        log(f'  📸 wait-async [{kind}]: {shot_path}')
+        log(f'  📸 wait [{kind}]: {shot_path}')
     except Exception as e:
-        log(f'  ⚠ wait-async screenshot err (no fatal): {str(e)[:70]}')
+        log(f'  ⚠ wait screenshot err (no fatal): {str(e)[:70]}')
+    try:
+        body = (page.evaluate('()=>document.body.innerText') or '')[:3000]
+    except Exception:
+        body = ''
+    low = body.lower()
+    if re.search(_FAIL_TEXT_RE, low):
+        _mini_diag(page, f'verify_{kind}', 'fail_text')
+        return False
+    if re.search(_OK_FACTOR_RE[kind], low):
+        _mini_diag(page, f'verify_{kind}', 'verified_text')
+        return True
+    log('  · sin señal clara tras 8s — fallback: UN reload-check (el interstitial '
+        'puede tener estado stale, pero confirmamos)')
     return _reload_factor_verified(page, kind)
 
 
 def _reload_factor_verified(page: Page, kind: str) -> Optional[bool]:
-    """Criterio AUTORITATIVO de verificación (lección 15-dic: el innerText
-    post-confirm mentía — la página volvía a ALMOST THERE con badge REQUIRED):
-    reload → 3s → ¿la sección del factor sigue con badge 'REQUIRED'?
-    kind: 'phone' | 'email'. Devuelve True (SIN REQUIRED = verificado de verdad),
-    False (sigue REQUIRED), None (indeterminable). Mini-diag siempre."""
+    """FALLBACK tras la verificación sin reload: solo se usa cuando el innerText
+    no da señal ni de éxito ni de fallo. OJO: el interstitial puede tener estado
+    stale y mostrar REQUIRED engañoso (evidencia 15-dic) — el criterio primario
+    es _verify_factor_primary. Devuelve True (SIN REQUIRED), False (sigue
+    REQUIRED), None (indeterminable). Mini-diag siempre."""
     try:
         page.reload(wait_until='domcontentloaded', timeout=30000)
     except Exception as e:
@@ -857,6 +900,7 @@ def phone_us(page: Page, user: ra.UserRow, run: ra.RunState) -> Optional[dict]:
     → tipeo humano código → Verify.
     Reglas: compra SOLO con campo visible; máx 2 números; fracaso → None
     (phone_verified=False; la cuenta sigue siendo válida)."""
+    _accept_consent_us(page)   # limpiar overlay Ketch que intercepte clicks
     clicked = ra.js_click(page, ADD_MY_PHONE_RE, exact=False)
     if clicked == 'navigated':
         page.wait_for_timeout(2000)
@@ -868,6 +912,7 @@ def phone_us(page: Page, user: ra.UserRow, run: ra.RunState) -> Optional[dict]:
         return None
     log(f'  ✓ click Add My Phone → {clicked!r}')
     page.wait_for_timeout(random.randint(900, 1600))
+    _accept_consent_us(page)   # el banner Ketch puede aparecer también aquí
 
     # Localizar campo ANTES de comprar (norma: no quemar órdenes)
     phone_inp = _find_phone_input_us(page, timeout_ms=15000)
@@ -1002,18 +1047,18 @@ def phone_us(page: Page, user: ra.UserRow, run: ra.RunState) -> Optional[dict]:
                     (code_inp2 or code_inp).press('Enter')
                     log('  ✓ fallback: Enter en input SMS')
                 except Exception: pass
-            # VERIFICACIÓN AUTORITATIVA POST-CONFIRM: espera 20s (verificación
-            # asíncrona) + screenshot intermedia + reload y check de REQUIRED.
-            # Si persiste: 1 reintento completo (el código puede seguir válido).
-            verified = _wait_async_verify(page, run, 'phone')
+            # VERIFICACIÓN PRIMARIA (sin reload): 8s + innerText — 'phone verified'
+            # = éxito; señal de fallo → reintento completo (el código puede seguir
+            # válido); sin señal → fallback reload-check (puede ser stale).
+            verified = _verify_factor_primary(page, run, 'phone')
             if verified is False:
-                log('  ⚠ teléfono sigue REQUIRED tras confirm+20s — reintento 1 vez')
+                log('  ⚠ teléfono no verificado tras confirm (señal de fallo) — reintento 1 vez')
                 inp_r = _find_input_us(page, code_sels, timeout_ms=6000)
                 if inp_r and _human_type_verified(inp_r, code, 'SMS-OTP (retry)'):
                     page.wait_for_timeout(500)
                     ra.js_click(page, r'confirm code|verify code|confirm|verify',
                                 exact=True)
-                    verified = _wait_async_verify(page, run, 'phone')
+                    verified = _verify_factor_primary(page, run, 'phone')
                 else:
                     log('  ⚠ input código no disponible para el reintento')
             if verified is False:
@@ -1172,6 +1217,9 @@ def register_one_us(row_idx: int, *, override_first=None, override_last=None,
             except Exception as e:
                 log(f'  ⚠ update final err: {e}')
 
+        # 4b) Botón Continue/Done/Finish del interstitial (finaliza la cuenta).
+        _continue_after_verified(page, run)
+
         # 5) FINAL INCONDICIONAL: navegar siempre a /member (el estado real de la
         #    sesión puede reflejarse solo fuera del interstitial), leer si hay
         #    sesión iniciada, screenshot DONE de ESE estado y persistir
@@ -1210,7 +1258,8 @@ def register_one_us(row_idx: int, *, override_first=None, override_last=None,
         except Exception as e:
             log(f'  ⚠ screenshot final err (no fatal): {str(e)[:80]}')
         usable = (bool(email_verified) and bool(phone_info)) or member_accessible
-        log(f'🏁 FIN email_verified={email_verified} phone_verified={bool(phone_info)} '
+        log(f'🏁 CUENTA COMPLETA phone={(phone_info or {}).get("phone")} '
+            f'email_verified={email_verified} phone_verified={bool(phone_info)} '
             f'member_accessible={member_accessible} usable={usable}')
         page.wait_for_timeout(8000)
 
@@ -1266,7 +1315,8 @@ def self_test() -> dict:
     for fn in ('open_profile_us', 'goto_signup_us', 'fill_signup_form_us',
                'email_otp_us', 'phone_us', 'save_account_us', 'register_one_us',
                '_verify_email_after_phone', '_send_code_us', '_dump_ui_state',
-               '_reload_factor_verified', '_wait_async_verify', '_mini_diag'):
+               '_reload_factor_verified', '_verify_factor_primary',
+               '_continue_after_verified', '_mini_diag'):
         present = fn in globals() and callable(globals()[fn])
         out['checks'][f'fn:{fn}'] = present
         if not present:
